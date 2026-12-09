@@ -295,6 +295,8 @@ class Theme:
             if self.media is None and self.poster is not None and not self.layers:
                 self.background.alpha_composite(self.poster)
         self.background = self.background.convert("RGB")
+        self.has_live_layers = any(layer.kind in ("Data", "Chart", "StatuBar", "ArchBar", "Clock")
+                                   for layer in self.layers)
 
     def landscape(self, image):
         if self.size == PORTRAIT:
@@ -322,7 +324,22 @@ class Theme:
         for layer in self.layers:
             self.draw_layer(image, draw, layer, values, second)
         self.chart_second = second
-        return self.landscape(image)
+        image = self.landscape(image)
+        if not self.has_live_layers and not overlay:
+            draw = ImageDraw.Draw(image)
+            face = typeface("", 24, False)
+            labels = []
+            for label, key in (("CPU", "CPULOAD"), ("内存", "RAMLOAD"),
+                               ("GPU", "GPULOAD"), ("显卡温度", "GPUTEMP")):
+                value, unit, _ = values[key]
+                labels.append(f"{label}  {value}{unit}" if value is not None else f"{label}  —")
+            text = "    ".join(labels)
+            right, bottom = LANDSCAPE[0] - 24, LANDSCAPE[1] - 20
+            width = round(draw.textlength(text, font=face))
+            draw.rounded_rectangle((right - width - 30, bottom - 41, right, bottom),
+                                   radius=6, fill=(13, 23, 38, 230))
+            draw.text((right - 15, bottom - 9), text, anchor="rb", font=face, fill="#d4ecff")
+        return image
 
     def draw_layer(self, image, draw, layer, values, second):
         kind, (x, y), cfg = layer.kind, layer.xy, layer.settings
@@ -410,7 +427,10 @@ def find_ffmpeg(root):
 def source_filter(size):
     w, h = size
     orientation = "landscape" if w > h else "portrait"
-    return (f"transpose=clock:passthrough={orientation},"
+    # Horizontal themes in the vendor pack store portrait video a quarter-turn
+    # clockwise from the authored canvas. Correct that before laying out text.
+    turn = "cclock" if size == LANDSCAPE else "clock"
+    return (f"transpose={turn}:passthrough={orientation},"
             f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2")
 
@@ -422,7 +442,7 @@ def ffmpeg_prefix(exe):
 
 def cache_video(root, theme, flip):
     digest = sha256(theme.signature.encode("ascii"))
-    digest.update(b"wire-v2-flip" if flip else b"wire-v2-normal")
+    digest.update(b"wire-v3-flip" if flip else b"wire-v3-normal")
     if theme.media:
         with theme.media.open("rb") as stream:
             while block := stream.read(262144):
@@ -476,7 +496,7 @@ class LocalVideo:
         self.size = theme.size
         self.process = subprocess.Popen(
             [*ffmpeg_prefix(find_ffmpeg(root)), "-stream_loop", "-1", "-i", str(theme.media),
-             "-an", "-vf", f"{source_filter(self.size)},fps=6", "-f", "rawvideo", "-pix_fmt",
+             "-an", "-vf", f"{source_filter(self.size)},fps=8", "-f", "rawvideo", "-pix_fmt",
              "rgb24", "pipe:1"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
         )

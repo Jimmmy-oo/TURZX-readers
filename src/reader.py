@@ -158,6 +158,15 @@ def encode_overlay(image, flip):
         wire_image(image, flip).save(output, format="PNG", compress_level=3)
         return output.getvalue()
 
+def encode_live_frame(image, flip):
+    frame = wire_image(image.convert("RGBA"), flip)
+    with io.BytesIO() as output:
+        frame.save(output, "PNG", compress_level=2)
+        if output.tell() <= 524288:
+            return output.getvalue()
+    return encode_png(image, flip)
+
+
 @dataclass(frozen=True, slots=True)
 class ScreenOutput:
     values: tuple
@@ -167,7 +176,6 @@ class ScreenOutput:
     overlay: bytes
     source: tuple | None = None
     preview: bool = False
-    local: bool = False
 
 def load_state():
     try:
@@ -194,7 +202,7 @@ class Reader:
         self.fullscreen = False
         self.preview_due = 0
         self.player = sd_theme.Player()
-        self.full_player = FullscreenTheme(APP_DIR, self.player, encode_png)
+        self.full_player = FullscreenTheme(APP_DIR, self.player, encode_live_frame)
         self.local_themes = catalog(APP_DIR)
         self.card_themes = ()
         self.card_job = None
@@ -286,7 +294,6 @@ class Reader:
         self.theme_flip_button = ttk.Checkbutton(options, text="翻转 180°", style="Toolbutton",
                                                  variable=self.theme_flip, command=self.apply_theme_flip)
         self.theme_flip_button.pack(side="right", padx=(5, 0))
-        self.live_fullscreen = tk.BooleanVar(value=preferences.get("live_fullscreen") is True)
         self.theme_choice = ttk.Combobox(options, textvariable=self.full_theme, width=26, state="readonly")
         self.theme_choice.pack(side="right")
         ttk.Label(options, text="全屏主题").pack(side="right", padx=6)
@@ -323,8 +330,6 @@ class Reader:
         themes = tk.Menu(menu, tearoff=False)
         themes.add_command(label="阅读模式", command=lambda: self.select_screen_mode(False))
         themes.add_command(label="全屏主题", command=lambda: self.select_screen_mode(True))
-        themes.add_checkbutton(label="全屏本地实时数据", variable=self.live_fullscreen,
-                               command=self.toggle_full_live)
         themes.add_command(label="刷新本地主题", command=self.reload_themes)
         themes.add_command(label="读取 SD 卡视频", command=self.read_card_themes)
         themes.add_command(label="重新检测 SD 卡", command=self.retry_sd)
@@ -348,8 +353,10 @@ class Reader:
             return
         if self.autosend:
             self.compose(only_if_changed=True)
-        if self.fullscreen and self.theme_source():
-            delay = 165 if self.full_player.video else 375
+        if self.fullscreen:
+            delay = 125 if self.full_player.video else 350
+            if self.full_player.key and self.full_player.key[0][0] == "sd":
+                delay = 700
         else:
             delay = 375 if self.player.active else round(1000 / theme_panel.FPS)
         self.root.after(delay if self.autosend else 650, self.refresh_theme)
@@ -661,10 +668,6 @@ class Reader:
         self.preview_due = 0
         self.select_screen_mode(True)
 
-    def toggle_full_live(self):
-        if self.fullscreen and self.theme_source():
-            self.select_full_theme()
-
     def reload_themes(self):
         self.local_themes = catalog(APP_DIR)
         if self.full_theme.get() != DEFAULT_THEME and self.theme_source() is None:
@@ -712,13 +715,13 @@ class Reader:
             self.sensors = Sensors(theme_panel.CpuLoad())
         if now >= self.sensor_due:
             self.dial_shown = self.sensors.sample(full=self.fullscreen)
-            self.sensor_due = now + 1.8
+            self.sensor_due = now + (1.0 if self.fullscreen else 1.8)
         side, flip = self.side.get(), self.output_flip()
         visible = self.root.state() not in ("iconic", "withdrawn")
         source = self.theme_source() if self.fullscreen else None
         if source:
             self.frame = ScreenOutput((self.dial_shown,), True, flip, None, b"", source,
-                                      visible and now >= self.preview_due, self.live_fullscreen.get())
+                                      visible and now >= self.preview_due)
             if self.autosend:
                 self.queue_frame()
             return
@@ -728,7 +731,7 @@ class Reader:
                   self.dial_shown, int(now * theme_panel.FPS))
         if visible and (not only_if_changed or now >= self.preview_due):
             self.draw_preview(render(*values, fullscreen=self.fullscreen))
-        overlay = encode_overlay(render(*values, fullscreen=self.fullscreen, overlay=True), flip)
+        overlay = b"" if self.fullscreen else encode_overlay(render(*values, overlay=True), flip)
         self.frame = ScreenOutput(values, self.fullscreen, flip, asset, overlay)
         if self.autosend:
             self.queue_frame()
@@ -765,11 +768,17 @@ class Reader:
     def send_current_frame(self, frame):
         if frame.source:
             output = self.full_player.present(frame.source, frame.flip, frame.values[0],
-                                              theme_panel.cpu_name(), preview=frame.preview, local=frame.local)
+                                              theme_panel.cpu_name(), preview=frame.preview)
             self.took_screen = True
             return output
         if self.full_player.key is not None:
             self.full_player.reset()
+        if frame.fullscreen:
+            self.player.suspend()
+            image = render(*frame.values, fullscreen=True)
+            display_image(encode_live_frame(image, frame.flip))
+            self.took_screen = True
+            return Playback("实时数据 · 电脑合成")
         if self.player.activate(frame.asset):
             display_image(frame.overlay)
             self.took_screen = True
@@ -826,7 +835,7 @@ class Reader:
         self.state["_preferences"] = {
             "palette": self.palette.get(), "hotkeys_v2": self.hotkey_pair,
             "font_size": self.layout_size, "scroll_step": int(self.scroll_step.get()),
-            "full_theme": self.full_theme.get(), "live_fullscreen": self.live_fullscreen.get(),
+            "full_theme": self.full_theme.get(),
             "theme_flip": self.theme_flip.get(), "reading_flip": self.flip.get(),
         }
         try:
