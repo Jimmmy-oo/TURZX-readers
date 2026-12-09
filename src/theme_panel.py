@@ -139,8 +139,9 @@ def draw_full_data(draw, metrics, gpu_name, cyan, white, navy):
     text(262, 55, cpu_name(), 25, bold=True)
     text(1411, 55, "MODEL", 23, bold=True)
     text(1531, 55, gpu_name[:20], 24, bold=True)
-    text(1896, 44, "C " + percent(extra.disk_c), 14, bold=True, anchor="rt")
-    text(1896, 95, "D " + percent(extra.disk_d), 14, bold=True, anchor="rt")
+    for label, y, usage in (("C", 44, extra.disk_c), ("D", 95, extra.disk_d)):
+        text(1904, y, label + " " + percent(usage), 13 if usage == 100 else 14,
+             bold=True, anchor="rt")
 
     text(281, 149, "内存已用", 18, bold=True)
     text(281, 181, capacity(metrics.ram_used, metrics.ram_total), 22, bold=True)

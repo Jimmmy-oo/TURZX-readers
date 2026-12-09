@@ -14,6 +14,7 @@ from datetime import datetime
 import subprocess
 
 from PIL import Image, ImageDraw, ImageFont
+from native_text import draw_text
 import nrbf
 
 LANDSCAPE = (1920, 480)
@@ -251,6 +252,9 @@ class Theme:
             root = ThemeRecords(raw).parse()
         except (IndexError, KeyError, TypeError, RecursionError, struct.error) as error:
             raise ValueError("无法读取 TURZX 主题结构。") from error
+        package = path.parents[2]
+        app_directory = package.parent if package.name.casefold() == "88inchtheme" else package
+        self.font_directory = app_directory / "theme-fonts"
         self.size = field(root, "width"), field(root, "height")
         if self.size not in (LANDSCAPE, PORTRAIT):
             raise ValueError("请选择 8.8 英寸的 1920×480 或 480×1920 主题。")
@@ -368,13 +372,17 @@ class Theme:
                 text = "—"
             else:
                 text = str(value)[:120] + (suffix if field(data, "ShowUnit") else "")
-            face = typeface(str(field(style, "name", "")), number(field(style, "size"), 24, 7, 250),
-                            bool(field(style, "isBold")))
-            alignment = field(field(style, "alignment"), "index", 0)
-            anchor = {0: "lt", 1: "mt", 2: "rt"}.get(alignment, "lt") if isinstance(alignment, int) else "lt"
-            if x >= self.size[0] - 36:  # Right-edge anchors in the vendor layouts.
-                anchor = "rt"
-            draw.text((x, y), text, font=face, fill=color(field(style, "color")), anchor=anchor)
+            family = str(field(style, "name", ""))
+            size = number(field(style, "size"), 24, 7, 250)
+            bold = bool(field(style, "isBold"))
+            align = number(field(field(style, "alignment"), "index"), 0, 0, 2)
+            ink = color(field(style, "color"))
+            try:
+                draw_text(image, (x, y), self.font_directory, family, size, bold, align, ink, text)
+            except OSError:
+                # Keep the point size and ascender anchor if a font cannot load in GDI+.
+                face = typeface(family, round(size * 4 / 3), bold)
+                draw.text((x, y), text, font=face, fill=ink, anchor=("la", "ma", "ra")[align])
             return
         if kind == "Clock":
             if layer.image:
@@ -442,7 +450,7 @@ def ffmpeg_prefix(exe):
 
 def cache_video(root, theme, flip):
     digest = sha256(theme.signature.encode("ascii"))
-    digest.update(b"wire-v3-flip" if flip else b"wire-v3-normal")
+    digest.update(b"wire-v4-flip" if flip else b"wire-v4-normal")
     if theme.media:
         with theme.media.open("rb") as stream:
             while block := stream.read(262144):
