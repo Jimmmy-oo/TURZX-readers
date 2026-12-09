@@ -1,0 +1,3 @@
+Pillow==13.0.0
+nrbf==0.1.2
+PyInstaller==6.22.3

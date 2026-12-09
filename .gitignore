@@ -1,0 +1,14 @@
+/reading-progress.json
+/reading-progress.tmp
+/88inchtheme/
+/theme/
+/video/
+/.theme-cache/
+/tools/
+/build/
+/dist/
+/.venv/
+__pycache__/
+*.pyc
+*.log
+*.rar
