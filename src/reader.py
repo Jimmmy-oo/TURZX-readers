@@ -265,8 +265,9 @@ class Reader:
         sides = ttk.Combobox(controls, textvariable=self.side, values=("左侧", "右侧"), width=4, state="readonly")
         sides.pack(side="left", padx=4)
         sides.bind("<<ComboboxSelected>>", self.settings_changed)
-        self.flip = tk.BooleanVar(value=True)
-        ttk.Checkbutton(controls, text="翻转 180°", variable=self.flip, command=self.settings_changed).pack(side="left", padx=4)
+        self.flip = tk.BooleanVar(value=preferences.get("reading_flip") is not False)
+        ttk.Checkbutton(controls, text="小说翻转 180°", variable=self.flip,
+                        command=self.settings_changed).pack(side="left", padx=4)
         self.link_button = ttk.Button(controls, text="开启小屏显示", command=self.switch_theme)
         self.link_button.pack(side="right")
         ttk.Button(controls, text="快捷键", command=self.edit_hotkeys).pack(side="right", padx=8)
@@ -281,6 +282,10 @@ class Reader:
         if not isinstance(theme, str) or (theme not in self.local_themes and not theme.startswith(CARD_PREFIX)):
             theme = DEFAULT_THEME
         self.full_theme = tk.StringVar(value=theme)
+        self.theme_flip = tk.BooleanVar(value=preferences.get("theme_flip") is not False)
+        self.theme_flip_button = ttk.Checkbutton(options, text="翻转 180°", style="Toolbutton",
+                                                 variable=self.theme_flip, command=self.apply_theme_flip)
+        self.theme_flip_button.pack(side="right", padx=(5, 0))
         self.live_fullscreen = tk.BooleanVar(value=preferences.get("live_fullscreen") is True)
         self.theme_choice = ttk.Combobox(options, textvariable=self.full_theme, width=26, state="readonly")
         self.theme_choice.pack(side="right")
@@ -359,7 +364,7 @@ class Reader:
                                                    initialfile=f"page-{self.page_number:04d}.jpg")
         if destination:
             try:
-                wire_image(self.image, self.flip.get()).save(destination, "JPEG", quality=96,
+                wire_image(self.image, self.output_flip()).save(destination, "JPEG", quality=96,
                                                             subsampling=0, optimize=True)
                 self.note.set("已导出 JPG。可在 TURZX 设备管理中上传到 SD 卡。")
             except OSError as exc:
@@ -633,8 +638,24 @@ class Reader:
         if selection.startswith(CARD_PREFIX) and selection not in choices:
             choices += (selection,)
         self.theme_choice.configure(values=choices)
+        self.update_theme_flip_button()
+
+    def update_theme_flip_button(self):
+        if self.full_theme.get().startswith(CARD_PREFIX):
+            self.theme_flip_button.state(["disabled"])
+        else:
+            self.theme_flip_button.state(["!disabled"])
+
+    def output_flip(self):
+        return self.theme_flip.get() if self.fullscreen else self.flip.get()
+
+    def apply_theme_flip(self):
+        self.save_progress()
+        if self.fullscreen:
+            self.select_screen_mode(True)
 
     def select_full_theme(self, _event=None):
+        self.update_theme_flip_button()
         self.image = self.thumb = None
         self.preview.configure(image="")
         self.preview_due = 0
@@ -692,7 +713,7 @@ class Reader:
         if now >= self.sensor_due:
             self.dial_shown = self.sensors.sample(full=self.fullscreen)
             self.sensor_due = now + 1.8
-        side, flip = self.side.get(), self.flip.get()
+        side, flip = self.side.get(), self.output_flip()
         visible = self.root.state() not in ("iconic", "withdrawn")
         source = self.theme_source() if self.fullscreen else None
         if source:
@@ -806,6 +827,7 @@ class Reader:
             "palette": self.palette.get(), "hotkeys_v2": self.hotkey_pair,
             "font_size": self.layout_size, "scroll_step": int(self.scroll_step.get()),
             "full_theme": self.full_theme.get(), "live_fullscreen": self.live_fullscreen.get(),
+            "theme_flip": self.theme_flip.get(), "reading_flip": self.flip.get(),
         }
         try:
             temporary = STATE.with_suffix(".tmp")
@@ -849,14 +871,14 @@ class Reader:
         if self.took_screen:
             try:
                 source = self.theme_source()
+                flip = self.theme_flip.get()
                 if source:
-                    self.full_player.leave_playing(source, self.flip.get(), self.dial_shown,
-                                                   theme_panel.cpu_name())
+                    self.full_player.leave_playing(source, flip, self.dial_shown, theme_panel.cpu_name())
                 else:
-                    asset = sd_theme.native_clip(sd_theme.FULL, self.flip.get())
+                    asset = sd_theme.native_clip(sd_theme.FULL, flip)
                     if not self.player.leave_playing(asset):
                         self.player.suspend()
-                        display_image(encode_png(render([], 32, fullscreen=True), self.flip.get()))
+                        display_image(encode_png(render([], 32, fullscreen=True), flip))
             except (OSError, ValueError):
                 pass
         self.full_player.reset()
