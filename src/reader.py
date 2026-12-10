@@ -497,26 +497,42 @@ class Reader:
             raise ValueError("三个快捷键须各不相同。")
         return tuple(zip((hotkeys.PREVIOUS, hotkeys.NEXT, hotkeys.SWITCH), codes))
 
-    def start_hotkeys(self):
+    def active_hotkeys(self, bindings):
+        if self.fullscreen or not self.path:
+            return tuple(binding for binding in bindings if binding[0] == hotkeys.SWITCH)
+        return bindings
+
+    def cancel_hotkey_retry(self):
+        if self.hotkey_retry is not None:
+            self.root.after_cancel(self.hotkey_retry)
+            self.hotkey_retry = None
+
+    def retry_hotkeys(self):
         self.hotkey_retry = None
+        self.start_hotkeys()
+
+    def start_hotkeys(self):
+        self.cancel_hotkey_retry()
         if self.closing:
             return
-        commands = self.parse_hotkeys(self.hotkey_pair)
-        if self.desktop.set_keys(commands, partial=True):
+        bindings = self.parse_hotkeys(self.hotkey_pair)
+        active = self.active_hotkeys(bindings)
+        if self.desktop.set_keys(active, partial=True):
             self.hotkey_error = ""
             return
-        missing = "、".join(name for name, (action, _) in zip(self.hotkey_pair, commands)
-                          if action not in self.desktop.keys)
+        missing_ids = {action for action, _ in active if action not in self.desktop.keys}
+        missing = "、".join(name for name, (action, _) in zip(self.hotkey_pair, bindings)
+                          if action in missing_ids)
         self.hotkey_error = f"快捷键 {missing} 暂不可用，正在重试。"
         self.note.set(self.hotkey_error)
-        self.hotkey_retry = self.root.after(2500, self.start_hotkeys)
+        self.hotkey_retry = self.root.after(2500, self.retry_hotkeys)
 
     def desktop_key(self, action):
         if self.closing:
             return
         if action == hotkeys.SWITCH:
             self.switch_theme()
-        elif not self.fullscreen:
+        elif not self.fullscreen and self.path:
             if action == hotkeys.PREVIOUS:
                 self.previous()
             elif action == hotkeys.NEXT:
@@ -533,7 +549,7 @@ class Reader:
         for row, (label, value) in enumerate(zip(("向前翻页", "向后翻页", "切换显示模式"), keys)):
             ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", pady=4)
             ttk.Entry(panel, textvariable=value, width=20).grid(row=row, column=1, padx=10)
-        feedback = tk.StringVar(value="可输入 PgUp、PgDn、F9 或 Alt+J。")
+        feedback = tk.StringVar(value="翻页键仅在阅读模式占用。可输入方向键、PgUp、F9 或 Alt+J。")
         ttk.Label(panel, textvariable=feedback, wraplength=275).grid(row=3, columnspan=2, sticky="w", pady=6)
 
         def save(_event=None):
@@ -543,13 +559,11 @@ class Reader:
             except (TypeError, ValueError) as error:
                 feedback.set(str(error))
                 return
-            if not self.desktop.set_keys(bindings):
+            if not self.desktop.set_keys(self.active_hotkeys(bindings)):
                 feedback.set("新快捷键被占用，请换一个。")
                 return
             self.hotkey_pair = updated
-            if self.hotkey_retry is not None:
-                self.root.after_cancel(self.hotkey_retry)
-                self.hotkey_retry = None
+            self.cancel_hotkey_retry()
             self.hotkey_error = ""
             self.save_progress()
             dialog.destroy()
@@ -767,8 +781,9 @@ class Reader:
             self.sensor_due = 0
         self.fullscreen = fullscreen
         self.autosend = True
+        self.start_hotkeys()
         self.link_button.configure(text="返回阅读" if fullscreen else "全屏主题")
-        self.note.set("正在切换到全屏主题…" if fullscreen else "正在切换到阅读模式…")
+        self.note.set(self.hotkey_error or ("正在切换到全屏主题…" if fullscreen else "正在切换到阅读模式…"))
         mode = "fullscreen" if fullscreen else "reading"
         if self.screen_mode != mode:
             self.screen_mode = mode
@@ -888,9 +903,7 @@ class Reader:
             return
         self.closing = True
         self.autosend = False
-        if self.hotkey_retry is not None:
-            self.root.after_cancel(self.hotkey_retry)
-            self.hotkey_retry = None
+        self.cancel_hotkey_retry()
         self.desktop.close()
         self.chapter_cancel.set()
         self.save_progress()
