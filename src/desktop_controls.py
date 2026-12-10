@@ -67,7 +67,7 @@ class IconData(C.Structure):
 class DesktopControls:
     def __init__(self, root, on_open, on_exit, on_key):
         self.root, self.on_open, self.on_exit, self.on_key = root, on_open, on_exit, on_key
-        self.keys = []
+        self.keys = {}
         self.events = deque()
         self.closed = False
         self.instance = bind(kernel, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
@@ -103,21 +103,27 @@ class DesktopControls:
     def restore_icon(self):
         self.in_tray = bool(self.notify(0, C.byref(self.icon)))
 
-    def set_keys(self, bindings):
-        self.clear_keys()
+    def set_keys(self, bindings, *, partial=False):
+        previous = self.keys.copy()
+        complete = self.update_keys(dict(bindings))
+        if not complete and not partial:
+            self.update_keys(previous)
+        return complete
+
+    def update_keys(self, bindings):
+        unregister = bind(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
         register = bind(user, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
-        for action, (mods, key) in bindings:
-            if not register(self.hwnd, action, mods | 0x4000, key):
-                self.clear_keys()
-                return False
-            self.keys.append(action)
-        return True
+        for action, binding in tuple(self.keys.items()):
+            if bindings.get(action) != binding:
+                unregister(self.hwnd, action)
+                del self.keys[action]
+        for action, (mods, key) in bindings.items():
+            if action not in self.keys and register(self.hwnd, action, mods | 0x4000, key):
+                self.keys[action] = (mods, key)
+        return self.keys == bindings
 
     def clear_keys(self):
-        unregister = bind(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
-        for action in self.keys:
-            unregister(self.hwnd, action)
-        self.keys.clear()
+        self.update_keys({})
 
     def window_proc(self, hwnd, msg, wparam, lparam):
         # Windows can dispatch this while Tcl is handling another native message.

@@ -215,6 +215,7 @@ class Reader:
         self.chapter_by_number = {}
         self.chapter_by_title = {}
         self.hotkey_error = ""
+        self.hotkey_retry = None
         self.took_screen = False
         self.closing = False
         self.thumb = None
@@ -226,6 +227,7 @@ class Reader:
         preferences = self.state.get("_preferences", {})
         if not isinstance(preferences, dict):
             preferences = {}
+        self.screen_mode = "reading" if preferences.get("screen_mode") == "reading" else "fullscreen"
         saved_keys = preferences.get("hotkeys_v2", hotkeys.DEFAULTS)
         try:
             self.hotkey_pair = tuple(saved_keys)
@@ -276,7 +278,7 @@ class Reader:
         self.flip = tk.BooleanVar(value=preferences.get("reading_flip") is not False)
         ttk.Checkbutton(controls, text="小说翻转 180°", variable=self.flip,
                         command=self.settings_changed).pack(side="left", padx=4)
-        self.link_button = ttk.Button(controls, text="开启小屏显示", command=self.switch_theme)
+        self.link_button = ttk.Button(controls, text="开启小屏显示", command=self.toggle_output)
         self.link_button.pack(side="right")
         ttk.Button(controls, text="快捷键", command=self.edit_hotkeys).pack(side="right", padx=8)
         options = ttk.Frame(body)
@@ -496,12 +498,18 @@ class Reader:
         return tuple(zip((hotkeys.PREVIOUS, hotkeys.NEXT, hotkeys.SWITCH), codes))
 
     def start_hotkeys(self):
-        if self.desktop.set_keys(self.parse_hotkeys(self.hotkey_pair)):
+        self.hotkey_retry = None
+        if self.closing:
+            return
+        commands = self.parse_hotkeys(self.hotkey_pair)
+        if self.desktop.set_keys(commands, partial=True):
             self.hotkey_error = ""
-            return True
-        self.hotkey_error = "有全局快捷键已被占用，可在设置里更改。"
+            return
+        missing = "、".join(name for name, (action, _) in zip(self.hotkey_pair, commands)
+                          if action not in self.desktop.keys)
+        self.hotkey_error = f"快捷键 {missing} 暂不可用，正在重试。"
         self.note.set(self.hotkey_error)
-        return False
+        self.hotkey_retry = self.root.after(2500, self.start_hotkeys)
 
     def desktop_key(self, action):
         if self.closing:
@@ -529,19 +537,21 @@ class Reader:
         ttk.Label(panel, textvariable=feedback, wraplength=275).grid(row=3, columnspan=2, sticky="w", pady=6)
 
         def save(_event=None):
-            previous = self.hotkey_pair
             updated = tuple(value.get().strip() for value in keys)
             try:
-                self.parse_hotkeys(updated)
+                bindings = self.parse_hotkeys(updated)
             except (TypeError, ValueError) as error:
                 feedback.set(str(error))
                 return
-            self.hotkey_pair = updated
-            if not self.start_hotkeys():
-                self.hotkey_pair = previous
-                self.start_hotkeys()
+            if not self.desktop.set_keys(bindings):
                 feedback.set("新快捷键被占用，请换一个。")
                 return
+            self.hotkey_pair = updated
+            if self.hotkey_retry is not None:
+                self.root.after_cancel(self.hotkey_retry)
+                self.hotkey_retry = None
+            self.hotkey_error = ""
+            self.save_progress()
             dialog.destroy()
 
         ttk.Button(panel, text="保存", command=save).grid(row=4, column=1, sticky="e")
@@ -736,12 +746,18 @@ class Reader:
         if self.autosend:
             self.queue_frame()
 
+    def toggle_output(self):
+        if self.autosend:
+            self.switch_theme()
+        else:
+            self.select_screen_mode(self.fullscreen or not self.path)
+
     def switch_theme(self):
         if not self.path and self.fullscreen:
             self.show_window()
             self.open_dialog()
             return
-        self.select_screen_mode(not self.fullscreen if self.autosend else not bool(self.path))
+        self.select_screen_mode(not self.fullscreen)
 
     def select_screen_mode(self, fullscreen):
         if not fullscreen and not self.path:
@@ -753,6 +769,10 @@ class Reader:
         self.autosend = True
         self.link_button.configure(text="返回阅读" if fullscreen else "全屏主题")
         self.note.set("正在切换到全屏主题…" if fullscreen else "正在切换到阅读模式…")
+        mode = "fullscreen" if fullscreen else "reading"
+        if self.screen_mode != mode:
+            self.screen_mode = mode
+            self.save_progress()
         self.compose()
 
     def retry_sd(self):
@@ -827,7 +847,7 @@ class Reader:
             self.startup_retries = 0
             medium = result.status if isinstance(result, Playback) else "SD 卡动画" if result else "电脑本地动画"
             if self.fullscreen:
-                self.note.set(f"全屏 · {self.full_theme.get()} · {medium}。")
+                self.note.set(self.hotkey_error or f"全屏 · {self.full_theme.get()} · {medium}。")
             else:
                 self.note.set(self.hotkey_error or f"{medium}。↑ / ↓ 按行滚动，End 切换显示，Ctrl+G 跳章。")
 
@@ -835,7 +855,7 @@ class Reader:
         self.state["_preferences"] = {
             "palette": self.palette.get(), "hotkeys_v2": self.hotkey_pair,
             "font_size": self.layout_size, "scroll_step": int(self.scroll_step.get()),
-            "full_theme": self.full_theme.get(),
+            "full_theme": self.full_theme.get(), "screen_mode": self.screen_mode,
             "theme_flip": self.theme_flip.get(), "reading_flip": self.flip.get(),
         }
         try:
@@ -862,14 +882,15 @@ class Reader:
         self.preview.configure(image="")
         self.thumb = self.image = None
         theme_panel.animation.cache_clear()
-        if self.autosend and not self.fullscreen:
-            self.select_screen_mode(True)
 
     def close(self):
         if self.closing:
             return
         self.closing = True
         self.autosend = False
+        if self.hotkey_retry is not None:
+            self.root.after_cancel(self.hotkey_retry)
+            self.hotkey_retry = None
         self.desktop.close()
         self.chapter_cancel.set()
         self.save_progress()
@@ -913,7 +934,7 @@ if __name__ == "__main__":
                         messagebox.showerror("无法打开小说", str(exc))
             if tray_start:
                 reader.startup_retries = 5
-                reader.select_screen_mode(True)
+                reader.select_screen_mode(reader.screen_mode != "reading" or not reader.path)
                 if not reader.desktop.in_tray:
                     window.iconify()
             window.mainloop()
