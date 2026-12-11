@@ -23,7 +23,7 @@ from desktop_controls import DesktopControls, single_instance, close_handle
 from telemetry import Sensors
 from fullscreen_theme import FullscreenTheme, Playback
 from vendor_theme import catalog
-from turzx_usb import display_image
+from turzx_usb import DeviceUnavailable, close_session, display_image
 
 WIDTH, HEIGHT, PANE = 1920, 480, 640
 MIRROR_WIDTH = WIDTH - PANE
@@ -121,24 +121,27 @@ def source_position(cookie):
     return cookie & ((1 << 64) - 1)
 
 
-def render(lines, size, palette="羊皮纸", side="右侧", metrics=None, theme_frame=0,
-           *, fullscreen=False, overlay=False):
+@lru_cache(maxsize=1)
+def reading_page(lines, size, palette):
     background, foreground = PALETTES[palette]
-    image = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0)) if overlay else Image.new(
-        "RGB", (WIDTH, HEIGHT), "#16191b")
-    if fullscreen:
-        theme_panel.draw_dial(image, 0, WIDTH, metrics, theme_frame, background=not overlay)
-        return image
-    draw = ImageDraw.Draw(image)
-    origin = MIRROR_WIDTH if side == "右侧" else 0
-    draw.rectangle((origin, 0, origin + PANE - 1, HEIGHT - 1), fill=background)
-    theme_panel.draw_dial(image, 0 if origin else PANE, MIRROR_WIDTH, metrics, theme_frame, background=not overlay)
+    page = Image.new("RGB", (PANE, HEIGHT), background)
+    draw = ImageDraw.Draw(page)
     pitch = round(size * 1.5)
     top = (HEIGHT - (visible_lines(size) - 1) * pitch - size) // 2
     for row, line in enumerate(lines):
-        draw.text((origin + MARGIN, top + row * pitch), line,
-                  font=font(size), fill=foreground, anchor="lt")
+        draw.text((MARGIN, top + row * pitch), line, font=font(size),
+                  fill=foreground, anchor="lt")
+    return page
+
+
+def render(lines, size, palette, side, metrics=None, theme_frame=0, *, overlay=False):
+    image = Image.new("RGBA" if overlay else "RGB", (WIDTH, HEIGHT))
+    origin = MIRROR_WIDTH if side == "右侧" else 0
+    image.paste(reading_page(tuple(lines), size, palette), (origin, 0))
+    theme_panel.draw_dial(image, 0 if origin else PANE, MIRROR_WIDTH, metrics,
+                          theme_frame, background=not overlay)
     return image
+
 
 def wire_image(image, flip=False):
     return image.transpose(Image.Transpose.ROTATE_270 if flip else Image.Transpose.ROTATE_90)
@@ -172,10 +175,9 @@ class ScreenOutput:
     values: tuple
     fullscreen: bool
     flip: bool
-    asset: Path | None
-    overlay: bytes
-    source: tuple | None = None
-    preview: bool = False
+    animation: int
+    source: tuple | None
+    preview: bool
 
 def load_state():
     try:
@@ -202,14 +204,15 @@ class Reader:
         self.fullscreen = False
         self.preview_due = 0
         self.player = sd_theme.Player()
-        self.full_player = FullscreenTheme(APP_DIR, self.player, encode_live_frame)
+        self.full_player = FullscreenTheme(APP_DIR, self.player, encode_live_frame, encode_overlay)
         self.local_themes = catalog(APP_DIR)
         self.card_themes = ()
         self.card_job = None
         self.lines = []
         self.sensors = None
         self.dial_shown = None
-        self.sensor_due = 0
+        self.refresh_interval = 167
+        self.reconnect_job = None
         self.chapter_key = None
         self.chapter_cancel = threading.Event()
         self.chapter_by_number = {}
@@ -340,7 +343,6 @@ class Reader:
         root.protocol("WM_DELETE_WINDOW", self.minimize_to_background)
         self.desktop = DesktopControls(root, self.show_window, self.close, self.desktop_key)
         self.start_hotkeys()
-        self.startup_retries = 0
 
     def open_dialog(self, _event=None):
         filename = filedialog.askopenfilename(filetypes=[("TXT 小说", "*.txt"), ("所有文件", "*.*")])
@@ -354,14 +356,8 @@ class Reader:
         if self.closing:
             return
         if self.autosend:
-            self.compose(only_if_changed=True)
-        if self.fullscreen:
-            delay = 125 if self.full_player.video else 350
-            if self.full_player.key and self.full_player.key[0][0] == "sd":
-                delay = 700
-        else:
-            delay = 375 if self.player.active else round(1000 / theme_panel.FPS)
-        self.root.after(delay if self.autosend else 650, self.refresh_theme)
+            self.compose(periodic=True)
+        self.root.after(self.refresh_interval if self.autosend else 650, self.refresh_theme)
 
     def export_page(self):
         if self.image is None:
@@ -729,36 +725,22 @@ class Reader:
         self.preview.configure(image=self.thumb)
         self.preview_due = time.monotonic() + 1.0
 
-    def compose(self, only_if_changed=False):
+    def compose(self, periodic=False):
         if not self.fullscreen and not self.path:
             return
-        if only_if_changed and self.future is not None and not self.future.done():
+        if periodic and self.future is not None:
             return
         now = time.monotonic()
-        if self.sensors is None:
-            self.sensors = Sensors(theme_panel.CpuLoad())
-        if now >= self.sensor_due:
-            self.dial_shown = self.sensors.sample(full=self.fullscreen)
-            self.sensor_due = now + (1.0 if self.fullscreen else 1.8)
-        side, flip = self.side.get(), self.output_flip()
         visible = self.root.state() not in ("iconic", "withdrawn")
-        source = self.theme_source() if self.fullscreen else None
-        if source:
-            self.frame = ScreenOutput((self.dial_shown,), True, flip, None, b"", source,
-                                      visible and now >= self.preview_due)
-            if self.autosend:
-                self.queue_frame()
-            return
-        variant = sd_theme.FULL if self.fullscreen else sd_theme.READ_RIGHT if side == "右侧" else sd_theme.READ_LEFT
-        asset = sd_theme.native_clip(variant, flip)
-        values = (tuple(self.lines), int(self.size.get()), self.palette.get(), side,
-                  self.dial_shown, int(now * theme_panel.FPS))
-        if visible and (not only_if_changed or now >= self.preview_due):
-            self.draw_preview(render(*values, fullscreen=self.fullscreen))
-        overlay = b"" if self.fullscreen else encode_overlay(render(*values, overlay=True), flip)
-        self.frame = ScreenOutput(values, self.fullscreen, flip, asset, overlay)
+        preview = visible and (not periodic or now >= self.preview_due)
+        values = (tuple(self.lines), int(self.size.get()), self.palette.get(), self.side.get())
+        frame = int(now * theme_panel.FPS)
+        source = (self.theme_source() or ("builtin", None)) if self.fullscreen else None
+        self.frame = ScreenOutput(values, self.fullscreen, self.output_flip(), frame, source, preview)
         if self.autosend:
             self.queue_frame()
+        elif preview and not self.fullscreen:
+            self.draw_preview(render(*values, self.dial_shown, frame))
 
     def toggle_output(self):
         if self.autosend:
@@ -777,8 +759,9 @@ class Reader:
         if not fullscreen and not self.path:
             self.note.set("请先打开一个 TXT 文件。")
             return
-        if fullscreen != self.fullscreen:
-            self.sensor_due = 0
+        if self.reconnect_job is not None:
+            self.root.after_cancel(self.reconnect_job)
+            self.reconnect_job = None
         self.fullscreen = fullscreen
         self.autosend = True
         self.start_hotkeys()
@@ -793,36 +776,50 @@ class Reader:
     def retry_sd(self):
         if self.closing:
             return
-        if self.future is not None and not self.future.done():
+        if self.future is not None:
             self.root.after(80, self.retry_sd)
             return
         self.player.retry()
         self.full_player.reset()
         self.select_screen_mode(self.fullscreen or not self.path)
 
+    def reconnect(self):
+        self.reconnect_job = None
+        self.retry_sd()
+
     def send_current_frame(self, frame):
-        if frame.source:
-            output = self.full_player.present(frame.source, frame.flip, frame.values[0],
-                                              theme_panel.cpu_name(), preview=frame.preview)
-            self.took_screen = True
-            return output
-        if self.full_player.key is not None:
-            self.full_player.reset()
+        if frame.source and frame.source[0] == "sd":
+            if self.sensors is not None:
+                self.sensors.close()
+                self.sensors = None
+        else:
+            if self.sensors is None:
+                self.sensors = Sensors(theme_panel.CpuLoad())
+            self.dial_shown = self.sensors.sample(full=frame.fullscreen)
+        metrics = self.dial_shown
         if frame.fullscreen:
-            self.player.suspend()
-            image = render(*frame.values, fullscreen=True)
-            display_image(encode_live_frame(image, frame.flip))
-            self.took_screen = True
-            return Playback("实时数据 · 电脑合成")
-        if self.player.activate(frame.asset):
-            display_image(frame.overlay)
-            self.took_screen = True
-            return True
-        self.player.suspend()
-        image = render(*frame.values, fullscreen=frame.fullscreen)
-        display_image(encode_png(image, frame.flip))
+            if self.full_player.key is None:
+                reading_page.cache_clear()
+            result = self.full_player.present(frame.source, frame.flip, metrics, frame.animation, frame.preview)
+        else:
+            if self.full_player.key is not None:
+                self.full_player.reset()
+            side = frame.values[3]
+            asset = sd_theme.native_clip(sd_theme.READ_RIGHT if side == "右侧" else sd_theme.READ_LEFT, frame.flip)
+            key = frame.values, metrics
+            native = self.player.present(asset, key, lambda: encode_overlay(
+                render(*frame.values, metrics, None, overlay=True), frame.flip,
+            ))
+            if native:
+                image = render(*frame.values, metrics, 0) if frame.preview else None
+                result = Playback(native[0], image, native[1])
+            else:
+                self.player.suspend()
+                image = render(*frame.values, metrics, frame.animation)
+                display_image(encode_png(image, frame.flip))
+                result = Playback("电脑本地动画", image if frame.preview else None, 167)
         self.took_screen = True
-        return False
+        return result
 
     def queue_frame(self):
         self.pending = self.frame
@@ -844,8 +841,7 @@ class Reader:
         error = output.exception()
         self.future = None
         result = output.result() if error is None else None
-        if (isinstance(result, Playback) and result.preview is not None and self.fullscreen
-                and self.theme_source() and self.pending is None
+        if (result is not None and result.preview is not None and self.pending is None
                 and self.root.state() not in ("iconic", "withdrawn")):
             self.draw_preview(result.preview)
         if self.autosend and error:
@@ -853,18 +849,20 @@ class Reader:
             self.pending = None
             self.link_button.configure(text="开启小屏显示")
             self.note.set(str(error))
-            if self.startup_retries:
-                self.startup_retries -= 1
-                self.root.after(3400, self.retry_sd)
-        elif self.autosend and self.pending is not None:
-            self.start_send()
+            if isinstance(error, DeviceUnavailable):
+                self.reconnect_job = self.root.after(3400, self.reconnect)
         elif self.autosend:
-            self.startup_retries = 0
-            medium = result.status if isinstance(result, Playback) else "SD 卡动画" if result else "电脑本地动画"
-            if self.fullscreen:
-                self.note.set(self.hotkey_error or f"全屏 · {self.full_theme.get()} · {medium}。")
+            self.refresh_interval = result.interval
+            if self.pending is not None:
+                self.start_send()
+            elif self.fullscreen:
+                status = self.hotkey_error or f"全屏 · {self.full_theme.get()} · {result.status}。"
+                if self.note.get() != status:
+                    self.note.set(status)
             else:
-                self.note.set(self.hotkey_error or f"{medium}。↑ / ↓ 按行滚动，End 切换显示，Ctrl+G 跳章。")
+                status = self.hotkey_error or f"{result.status}。↑ / ↓ 按行滚动，End 切换显示，Ctrl+G 跳章。"
+                if self.note.get() != status:
+                    self.note.set(status)
 
     def save_progress(self):
         self.state["_preferences"] = {
@@ -907,24 +905,20 @@ class Reader:
         self.desktop.close()
         self.chapter_cancel.set()
         self.save_progress()
-        if self.sensors:
-            self.sensors.close()
         self.pending = None
         self.executor.shutdown(wait=True, cancel_futures=True)
-        if self.took_screen:
-            try:
-                source = self.theme_source()
-                flip = self.theme_flip.get()
-                if source:
-                    self.full_player.leave_playing(source, flip, self.dial_shown, theme_panel.cpu_name())
-                else:
-                    asset = sd_theme.native_clip(sd_theme.FULL, flip)
-                    if not self.player.leave_playing(asset):
-                        self.player.suspend()
-                        display_image(encode_png(render([], 32, fullscreen=True), flip))
-            except (OSError, ValueError):
-                pass
-        self.full_player.reset()
+        if self.sensors:
+            self.sensors.close()
+        try:
+            if self.took_screen:
+                source = self.theme_source() or ("builtin", None)
+                self.full_player.leave_playing(source, self.theme_flip.get(), self.dial_shown)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.full_player.reset()
+            self.player.retry()
+            close_session()
         self.root.destroy()
 
 if __name__ == "__main__":
@@ -946,7 +940,6 @@ if __name__ == "__main__":
                     if not tray_start:
                         messagebox.showerror("无法打开小说", str(exc))
             if tray_start:
-                reader.startup_retries = 5
                 reader.select_screen_mode(reader.screen_mode != "reading" or not reader.path)
                 if not reader.desktop.in_tray:
                     window.iconify()

@@ -299,8 +299,11 @@ class Theme:
             if self.media is None and self.poster is not None and not self.layers:
                 self.background.alpha_composite(self.poster)
         self.background = self.background.convert("RGB")
-        self.has_live_layers = any(layer.kind in ("Data", "Chart", "StatuBar", "ArchBar", "Clock")
-                                   for layer in self.layers)
+        self.foreground_start = next(
+            (index for index, layer in enumerate(self.layers) if layer.kind not in ("Image", "Text")),
+            len(self.layers),
+        )
+        self.has_live_layers = self.foreground_start < len(self.layers)
 
     def landscape(self, image):
         if self.size == PORTRAIT:
@@ -310,9 +313,8 @@ class Theme:
     def decoration(self):
         image = Image.new("RGBA", self.size)
         draw = ImageDraw.Draw(image)
-        for layer in self.layers:
-            if layer.kind in ("Image", "Text"):
-                self.draw_layer(image, draw, layer, {}, None)
+        for layer in self.layers[:self.foreground_start]:
+            self.draw_layer(image, draw, layer, {}, None)
         return image
 
     def poster_frame(self):
@@ -325,11 +327,12 @@ class Theme:
         image = (Image.new("RGBA", self.size) if overlay else
                  (background if background is not None else self.background).convert("RGBA"))
         draw = ImageDraw.Draw(image)
-        for layer in self.layers:
+        layers = self.layers[self.foreground_start:] if overlay else self.layers
+        for layer in layers:
             self.draw_layer(image, draw, layer, values, second)
         self.chart_second = second
         image = self.landscape(image)
-        if not self.has_live_layers and not overlay:
+        if not self.has_live_layers:
             draw = ImageDraw.Draw(image)
             face = typeface("", 24, False)
             labels = []
@@ -450,7 +453,7 @@ def ffmpeg_prefix(exe):
 
 def cache_video(root, theme, flip):
     digest = sha256(theme.signature.encode("ascii"))
-    digest.update(b"wire-v4-flip" if flip else b"wire-v4-normal")
+    digest.update(b"wire-v5-flip" if flip else b"wire-v5-normal")
     if theme.media:
         with theme.media.open("rb") as stream:
             while block := stream.read(262144):
@@ -521,4 +524,5 @@ class LocalVideo:
             self.process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self.process.kill()
+            self.process.wait()
             self.process.wait()

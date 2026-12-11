@@ -91,8 +91,9 @@ def draw_dial(image, left, width, metrics=None, frame=0, *, background=True):
     arc = (left + 956, 148, left + 1140, 332)
     if metrics.gpu:
         draw.arc(arc, start=100, end=100 + 330 * metrics.gpu / 100, fill="#a91ecc", width=6)
-    angle = (frame * 9) % 360
-    draw.arc(arc, start=angle, end=angle + 26, fill="#5ceefa", width=5)
+    if frame is not None:
+        angle = (frame * 9) % 360
+        draw.arc(arc, start=angle, end=angle + 26, fill="#5ceefa", width=5)
 
     gpu_name = metrics.gpu_name.removeprefix("NVIDIA GeForce ") if metrics.gpu_name else "GPU"
     if width == 1920:

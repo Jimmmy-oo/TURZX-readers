@@ -5,6 +5,7 @@ from ctypes import wintypes as W
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from time import monotonic
 
 from full_telemetry import ExtraReadings, FullMonitor
 
@@ -48,6 +49,10 @@ class Sensors:
     def __init__(self, cpu):
         self.cpu = cpu
         self.full_monitor = None
+        self.due = self.slow_gpu_due = 0.0
+        self.last_full = False
+        self.readings = Readings()
+        self.gpu_details = (None, None, None)
         self.clock = self.watts = None
         self.memory = function(C.WinDLL("kernel32"), "GlobalMemoryStatusEx", C.POINTER(MemoryStatus))
         self.gpu = None
@@ -78,6 +83,10 @@ class Sensors:
             pass
 
     def sample(self, *, full=False):
+        now = monotonic()
+        if now < self.due and full == self.last_full:
+            return self.readings
+        self.due, self.last_full = now + 1, full
         cpu = self.cpu.sample()
         memory = MemoryStatus(length=C.sizeof(MemoryStatus))
         ram = used = total = None
@@ -87,13 +96,18 @@ class Sensors:
             total = round(memory.total_physical / GiB, 1)
         gpu = degrees = vram_used = vram_total = mhz = watts = extra = None
         if self.gpu is not None:
-            load, temp, vram = GpuUtilization(), C.c_uint(), GpuMemory()
+            load = GpuUtilization()
             if self.util(self.gpu, C.byref(load)) == 0 and load.gpu <= 100:
                 gpu = int(load.gpu)
-            if self.temp(self.gpu, 0, C.byref(temp)) == 0 and temp.value <= 130:
-                degrees = int(temp.value)
-            if self.vram(self.gpu, C.byref(vram)) == 0 and vram.used <= vram.total:
-                vram_used, vram_total = round(vram.used / GiB, 1), round(vram.total / GiB, 1)
+            if now >= self.slow_gpu_due:
+                temp, vram = C.c_uint(), GpuMemory()
+                if self.temp(self.gpu, 0, C.byref(temp)) == 0 and temp.value <= 130:
+                    degrees = int(temp.value)
+                if self.vram(self.gpu, C.byref(vram)) == 0 and vram.used <= vram.total:
+                    vram_used, vram_total = round(vram.used / GiB, 1), round(vram.total / GiB, 1)
+                self.gpu_details = degrees, vram_used, vram_total
+                self.slow_gpu_due = now + 2
+            degrees, vram_used, vram_total = self.gpu_details
             if full:
                 clock, power = C.c_uint(), C.c_uint()
                 if self.clock and self.clock(self.gpu, 0, C.byref(clock)) == 0:
@@ -104,8 +118,9 @@ class Sensors:
             if self.full_monitor is None:
                 self.full_monitor = FullMonitor()
             extra = self.full_monitor.sample()
-        return Readings(cpu, ram, used, total, gpu, degrees, vram_used, vram_total, self.gpu_name,
-                        mhz, watts, extra)
+        self.readings = Readings(cpu, ram, used, total, gpu, degrees, vram_used, vram_total,
+                                 self.gpu_name, mhz, watts, extra)
+        return self.readings
 
     def close(self):
         if self.shutdown:

@@ -7,6 +7,8 @@ import ctypes as C
 import io
 from ctypes import wintypes as W
 from datetime import datetime
+from functools import lru_cache
+from threading import Lock
 import struct
 import uuid
 
@@ -98,16 +100,21 @@ def display_image(png):
     if reply[1] != 0xC8:
         raise OSError(f"图灵屏拒绝页面（状态码 {reply[1]}）。")
 
-def clear_display():
+@lru_cache(maxsize=2)
+def blank_frame(alpha):
     with io.BytesIO() as stream:
-        Image.new("RGBA", (480, 1920), (0, 0, 0, 255)).save(stream, format="PNG")
-        display_image(stream.getvalue())
+        Image.new("RGBA", (480, 1920), (0, 0, 0, alpha)).save(stream, format="PNG")
+        return stream.getvalue()
+
+
+def clear_display():
+    display_image(blank_frame(255))
     clear_overlay()
 
+
 def clear_overlay():
-    with io.BytesIO() as stream:
-        Image.new("RGBA", (480, 1920), (0, 0, 0, 0)).save(stream, format="PNG")
-        display_image(stream.getvalue())
+    display_image(blank_frame(0))
+
 
 def reboot_display():
     # The device disconnects while it applies its volatile display reset.
@@ -120,54 +127,105 @@ def panel_version():
         raise OSError("小屏尚未完成重新连接。")
     return version
 
-def _transfer(command, payload=b"", expect_reply=True, arguments=None, raw_reply=False):
-    paths = interface_paths()
-    if len(paths) != 1:
-        if not paths:
-            raise OSError("找不到图灵屏。请连接 USB，并在 TURZX 中切回副屏模式。")
-        raise OSError("检测到多块同型号屏幕，请先保留要阅读的那块。")
-    packet = make_packet(command, payload, arguments)
-    kernel = C.WinDLL("kernel32", use_last_error=True)
-    usb = C.WinDLL("winusb", use_last_error=True)
-    create = bind(kernel, "CreateFileW", PTR, W.LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, PTR)
-    close = bind(kernel, "CloseHandle", W.BOOL, PTR)
-    initialize = bind(usb, "WinUsb_Initialize", W.BOOL, PTR, C.POINTER(PTR))
-    free = bind(usb, "WinUsb_Free", W.BOOL, PTR)
-    query = bind(usb, "WinUsb_QueryPipe", W.BOOL, PTR, BYTE, BYTE, C.POINTER(PipeInfo))
-    policy = bind(usb, "WinUsb_SetPipePolicy", W.BOOL, PTR, BYTE, DWORD, DWORD, PTR)
-    write = bind(usb, "WinUsb_WritePipe", W.BOOL, PTR, BYTE, PTR, DWORD, C.POINTER(DWORD), PTR)
-    read = bind(usb, "WinUsb_ReadPipe", W.BOOL, PTR, BYTE, PTR, DWORD, C.POINTER(DWORD), PTR)
-    file = create(paths[0], 0xC0000000, 3, None, 3, 0x40000000, None)
-    wincheck(file not in (None, PTR(-1).value), "打开图灵屏 USB（请先退出官方 TURZX）")
-    device = PTR()
-    try:
-        wincheck(initialize(file, C.byref(device)), "初始化图灵屏 WinUSB")
-        endpoints = {}
-        for index in range(16):
-            pipe = PipeInfo()
-            if not query(device, 0, index, C.byref(pipe)):
-                break
-            if pipe.kind == 2:
-                endpoints[bool(pipe.address & 0x80)] = pipe.address
-        if len(endpoints) != 2:
-            raise OSError("没有找到图灵屏的收发端点。")
-        for endpoint in endpoints.values():
+class DeviceUnavailable(OSError):
+    """The device must be opened again before sending more commands."""
+
+
+class UsbSession:
+    def __init__(self):
+        paths = interface_paths()
+        if len(paths) != 1:
+            if not paths:
+                raise DeviceUnavailable("找不到图灵屏。请连接 USB，并将小屏切回 USB 副屏模式。")
+            raise DeviceUnavailable("检测到多块同型号屏幕，请先保留要阅读的那块。")
+        kernel = C.WinDLL("kernel32", use_last_error=True)
+        usb = C.WinDLL("winusb", use_last_error=True)
+        create = bind(kernel, "CreateFileW", PTR, W.LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, PTR)
+        self.close_file = bind(kernel, "CloseHandle", W.BOOL, PTR)
+        self.free = bind(usb, "WinUsb_Free", W.BOOL, PTR)
+        self.write = bind(usb, "WinUsb_WritePipe", W.BOOL, PTR, BYTE, PTR, DWORD, C.POINTER(DWORD), PTR)
+        self.read = bind(usb, "WinUsb_ReadPipe", W.BOOL, PTR, BYTE, PTR, DWORD, C.POINTER(DWORD), PTR)
+        initialize = bind(usb, "WinUsb_Initialize", W.BOOL, PTR, C.POINTER(PTR))
+        query = bind(usb, "WinUsb_QueryPipe", W.BOOL, PTR, BYTE, BYTE, C.POINTER(PipeInfo))
+        policy = bind(usb, "WinUsb_SetPipePolicy", W.BOOL, PTR, BYTE, DWORD, DWORD, PTR)
+        self.device = PTR()
+        self.file = create(paths[0], 0xC0000000, 3, None, 3, 0x40000000, None)
+        wincheck(self.file not in (None, PTR(-1).value), "打开图灵屏 USB（请先退出官方 TURZX）")
+        try:
+            wincheck(initialize(self.file, C.byref(self.device)), "初始化图灵屏 WinUSB")
+            endpoints = {}
+            for index in range(16):
+                pipe = PipeInfo()
+                if not query(self.device, 0, index, C.byref(pipe)):
+                    break
+                if pipe.kind == 2:
+                    endpoints[bool(pipe.address & 0x80)] = pipe.address
+            if len(endpoints) != 2:
+                raise OSError("没有找到图灵屏的收发端点。")
             timeout = DWORD(1800)
-            wincheck(policy(device, endpoint, 3, C.sizeof(timeout), C.byref(timeout)), "设置图灵屏 USB 超时")
+            for endpoint in endpoints.values():
+                wincheck(policy(self.device, endpoint, 3, C.sizeof(timeout), C.byref(timeout)),
+                         "设置图灵屏 USB 超时")
+            self.input, self.output = endpoints[True], endpoints[False]
+            self.response = C.create_string_buffer(512)
+        except OSError:
+            self.close()
+            raise
+
+    def close(self):
+        if self.device:
+            self.free(self.device)
+            self.device = PTR()
+        if self.file:
+            self.close_file(self.file)
+            self.file = None
+
+    def exchange(self, command, packet, expect_reply, raw_reply):
         transferred = DWORD()
-        wincheck(write(device, endpoints[False], C.create_string_buffer(packet), len(packet), C.byref(transferred), None), "发送页面")
+        wincheck(self.write(self.device, self.output, C.c_char_p(packet), len(packet),
+                            C.byref(transferred), None), "发送小屏命令")
         if transferred.value != len(packet):
-            raise OSError(f"页面未完整发送（{transferred.value}/{len(packet)} 字节）。")
+            raise OSError(f"小屏命令未完整发送（{transferred.value}/{len(packet)} 字节）。")
         if not expect_reply:
             return None
-        response = C.create_string_buffer(512)
-        # An earlier controller can leave a reply queued on the input pipe.
+        # Discard stale replies left by a previous controller or a failed transfer.
         for _ in range(28):
-            wincheck(read(device, endpoints[True], response, 512, C.byref(transferred), None), "等待图灵屏确认")
-            if raw_reply or transferred.value >= 2 and response[0][0] == command:
-                return response.raw[:transferred.value]
+            wincheck(self.read(self.device, self.input, self.response, len(self.response),
+                               C.byref(transferred), None), "等待图灵屏确认")
+            length = transferred.value
+            if raw_reply or length >= 2 and self.response[0][0] == command:
+                return self.response[:length]
         raise OSError("图灵屏未返回匹配的确认。")
-    finally:
-        if device:
-            free(device)
-        close(file)
+
+
+_session = None
+_session_lock = Lock()
+
+
+def close_session():
+    global _session
+    with _session_lock:
+        if _session is not None:
+            _session.close()
+            _session = None
+
+
+def _transfer(command, payload=b"", expect_reply=True, arguments=None, raw_reply=False):
+    global _session
+    packet = make_packet(command, payload, arguments)
+    with _session_lock:
+        try:
+            if _session is None:
+                _session = UsbSession()
+            return _session.exchange(command, packet, expect_reply, raw_reply)
+        except OSError as error:
+            if _session is not None:
+                _session.close()
+                _session = None
+            # A lost reply can follow a successful write. Only the caller can
+            # safely decide whether to retry the complete display operation.
+            raise DeviceUnavailable(str(error)) from error
+        finally:
+            if not expect_reply and _session is not None:
+                _session.close()
+                _session = None

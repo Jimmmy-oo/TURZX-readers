@@ -6,7 +6,7 @@ import re
 import struct
 import time
 
-from turzx_usb import _transfer, clear_display
+from turzx_usb import DeviceUnavailable, _transfer, clear_display, display_image
 
 VIDEO_DIR = "/tmp/sdcard/mmcblk0p1/video/"
 CHUNK_SIZE = 202752
@@ -122,6 +122,8 @@ def install(asset, expected=None):
                 sent += len(chunk)
                 header = struct.pack(">IIB", len(chunk), len(chunk), int(sent == size))
                 request(39, chunk, arguments=header)
+    except DeviceUnavailable:
+        raise
     except OSError as error:
         raise OSError("SD 卡动画写入未完成。再次启用时可重试。") from error
     if remote_size(path) != size:
@@ -144,6 +146,7 @@ def play(name):
     if remote_size(path) == 0:
         raise OSError("SD 卡上找不到对应动画。")
     stop()
+    request(123, status=None)
     clear_display()
     request(110, arguments=path_arguments(path))
     for _ in range(10):
@@ -154,48 +157,158 @@ def play(name):
 
 
 
+class SdPlaybackStopped(OSError):
+    """The device accepted an overlay but stopped local playback."""
+
+
+class VideoStream:
+    """Send compressed video to the panel decoder without decoding it on the PC."""
+
+    def __init__(self, asset, fps):
+        self.file = asset.open("rb")
+        try:
+            if not self.file.read(4).startswith((b"\0\0\1", b"\0\0\0\1")):
+                raise ValueError("动画不是小屏可读的 H.264 格式。")
+            self.file.seek(0)
+            request(123, status=None)
+            request(52, status=None)
+            request(15, arguments=bytes([fps]), status=None)
+            limit = struct.unpack_from(">I", request(17, status=None, minimum=12), 8)[0]
+            if limit > 4 * 1024 * 1024:
+                raise ValueError("小屏返回了无效的视频块大小。")
+            self.block = min(limit or CHUNK_SIZE, CHUNK_SIZE)
+            self.size = asset.stat().st_size
+            self.position = 0
+        except (OSError, ValueError):
+            self.file.close()
+            raise
+
+    def pump(self):
+        depth = request(122, status=None, minimum=9)[8]
+        if depth > 2:
+            return 250
+        for _ in range(2 if depth == 0 else 1):
+            payload = self.file.read(self.block)
+            if not payload:
+                raise OSError("本地动画文件已改变。")
+            self.position += len(payload)
+            final = self.position >= self.size
+            # Firmware 0029 acknowledges these writes with a zero-length packet.
+            _transfer(121, payload, arguments=struct.pack(">IB", len(payload), final), raw_reply=True)
+            if final:
+                self.file.seek(0)
+                self.position = 0
+        return 125
+
+    def close(self):
+        self.file.close()
+
+
 class Player:
-    """Serially switches the screen's stored video and keeps the active clip identity."""
+    """Keeps either a device-local video or a compressed USB stream active."""
 
     def __init__(self):
-        self.active = None
-        self.names = {}
-        self.failures = {}
+        self.stream = None
+        self.sd_overlay_rejected = False
+        self.retry()
 
     def activate(self, asset):
         if self.active == asset:
             return True
         if asset in self.failures:
             return False
-        self.active = None
+        self.suspend()
         try:
-            name = self.names.get(asset) or install(asset)
-            self.names[asset] = name
+            if isinstance(asset, str):
+                name = asset
+            else:
+                name = self.names.get(asset)
+                if name is None:
+                    if not storage()[0]:
+                        raise OSError("小屏没有可用的 SD 卡。")
+                    name = self.names[asset] = install(asset)
             play(name)
+        except DeviceUnavailable:
+            raise
         except (OSError, ValueError) as error:
             self.failures[asset] = str(error)
-            try:
-                stop()
-            except OSError:
-                pass
             return False
-        self.active = asset
+        self.active, self.overlay_key, self.verify_due = asset, None, 0.0
         return True
 
+    def verify(self):
+        now = time.monotonic()
+        if now >= self.verify_due:
+            if not playback_flag():
+                raise SdPlaybackStopped("小屏的 SD 卡动画已停止。")
+            self.verify_due = now + 5
+
+    def update_overlay(self, key, encode):
+        if key != self.overlay_key:
+            display_image(encode())
+            self.overlay_key = key
+
+    def present(self, asset, key, encode, *, fps=24):
+        if not self.sd_overlay_rejected and self.activate(asset):
+            try:
+                first = self.overlay_key is None
+                self.update_overlay(key, encode)
+                if first:
+                    # A successful PNG reply can precede the firmware stopping SD playback.
+                    time.sleep(.25)
+                self.verify()
+                return "SD 卡动画 · 实时数据", 1000
+            except DeviceUnavailable:
+                raise
+            except SdPlaybackStopped:
+                self.sd_overlay_rejected = True
+                self.suspend()
+            except (OSError, ValueError) as error:
+                self.failures[asset] = str(error)
+                self.suspend()
+
+        if asset in self.stream_failures:
+            return None
+        try:
+            if self.stream_asset != asset:
+                self.suspend()
+                self.stream = VideoStream(asset, fps)
+                self.stream_asset = asset
+            self.update_overlay(key, encode)
+            delay = self.stream.pump()
+            return "小屏硬解动画 · 实时数据", delay
+        except DeviceUnavailable:
+            raise
+        except (OSError, ValueError):
+            self.stream_failures.add(asset)
+            self.suspend()
+            return None
+
     def leave_playing(self, asset):
-        if not self.activate(asset):
-            return False
-        # Clear old telemetry before, not after, starting the autonomous loop.
-        # A fully transparent 102 frame after playback starts is treated as clear.
-        play(self.names[asset])
+        if self.active != asset:
+            self.failures.pop(asset, None)
+            return self.activate(asset)
+        if self.overlay_key is not None or not playback_flag():
+            # Clearing the foreground after playback starts can clear the video.
+            play(asset if isinstance(asset, str) else self.names[asset])
+            self.overlay_key = None
         return True
 
     def suspend(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = self.stream_asset = None
+            request(123, status=None)
         if self.active is not None:
-            stop()
             self.active = None
+            stop()
+        self.overlay_key = None
 
     def retry(self):
-        self.active = None
-        self.names.clear()
-        self.failures.clear()
+        if self.stream is not None:
+            self.stream.close()
+        self.stream = self.stream_asset = self.active = self.overlay_key = None
+        self.verify_due = 0.0
+        self.names = {}
+        self.failures = {}
+        self.stream_failures = set()
