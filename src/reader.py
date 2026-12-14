@@ -523,11 +523,15 @@ class Reader:
         self.note.set(self.hotkey_error)
         self.hotkey_retry = self.root.after(2500, self.retry_hotkeys)
 
-    def desktop_key(self, action):
+    def desktop_key(self, action, *, remote=False):
         if self.closing:
             return
         if action == hotkeys.SWITCH:
-            self.switch_theme()
+            if remote and not self.path:
+                self.show_window()
+                self.open_dialog()
+            else:
+                self.switch_theme()
         elif not self.fullscreen and self.path:
             if action == hotkeys.PREVIOUS:
                 self.previous()

@@ -5,6 +5,8 @@ import ctypes as C
 from ctypes import wintypes as W
 from pathlib import Path
 
+from jx13_input import Jx13Input, WM_INPUT, WM_INPUT_DEVICE_CHANGE
+
 WM_HOTKEY = 0x0312
 WM_TRAY = 0x8051
 WM_REOPEN = 0x8052
@@ -68,6 +70,7 @@ class DesktopControls:
     def __init__(self, root, on_open, on_exit, on_key):
         self.root, self.on_open, self.on_exit, self.on_key = root, on_open, on_exit, on_key
         self.keys = {}
+        self.jx13 = None
         self.events = deque()
         self.closed = False
         self.instance = bind(kernel, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
@@ -98,6 +101,10 @@ class DesktopControls:
                              tip=WINDOW_TITLE)
         self.notify = bind(shell, "Shell_NotifyIconW", W.BOOL, W.DWORD, C.POINTER(IconData))
         self.restore_icon()
+        try:
+            self.jx13 = Jx13Input(user, bind, self.hwnd)
+        except OSError:
+            pass
         self.timer = root.after(70, self.dispatch)
 
     def restore_icon(self):
@@ -128,6 +135,12 @@ class DesktopControls:
     def window_proc(self, hwnd, msg, wparam, lparam):
         # Windows can dispatch this while Tcl is handling another native message.
         # Save only the data here and let the next Tk timer handle it.
+        if self.jx13 is not None:
+            if msg == WM_INPUT:
+                for action in self.jx13.actions(lparam):
+                    self.events.append((WM_INPUT, action, 0))
+            elif msg == WM_INPUT_DEVICE_CHANGE:
+                self.jx13.forget(lparam)
         if msg in (WM_HOTKEY, WM_TRAY, WM_REOPEN) or msg == self.taskbar_created:
             self.events.append((msg, wparam, lparam))
             return 0
@@ -140,6 +153,8 @@ class DesktopControls:
                 msg, action, button = self.events.popleft()
                 if msg == WM_HOTKEY:
                     self.on_key(action)
+                elif msg == WM_INPUT:
+                    self.on_key(action, remote=True)
                 elif msg == WM_REOPEN or msg == WM_TRAY and button == 0x0202:
                     self.on_open()
                 elif msg == WM_TRAY and button == 0x0205:
@@ -180,6 +195,9 @@ class DesktopControls:
         if self.timer is not None:
             self.root.after_cancel(self.timer)
         self.clear_keys()
+        if self.jx13 is not None:
+            self.jx13.close()
+            self.jx13 = None
         self.notify(2, C.byref(self.icon))
         bind(user, "DestroyWindow", W.BOOL, W.HWND)(self.hwnd)
         bind(user, "UnregisterClassW", W.BOOL, W.LPCWSTR, W.HINSTANCE)(
