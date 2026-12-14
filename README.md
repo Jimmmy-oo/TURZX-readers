@@ -33,4 +33,21 @@ tools/ffmpeg.exe
 
 使用 Windows Python 3.12，安装 requirements.txt 中的依赖，然后运行 build.ps1。生成文件位于 dist/TurzxReader。内置默认画面和程序资源取自仓库现有的 _internal。额外的官方主题包、FFmpeg 程序和阅读进度由使用者自行在本地配置。
 
+## 运行测试
+
+测试不依赖真机，通过模拟传输覆盖协议编解包、命令路径与纯逻辑函数。使用 Windows Python 3.12（`D:\Software\Python312\python.exe`），先安装测试依赖再运行：
+
+```text
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/ -v
+```
+
+覆盖范围：
+
+- `tests/test_protocol.py`：协议编解包（`make_packet`）、102 PNG、121 H.264 流、111/112 停止顺序、断线重连、SD 叠加停播回退、目录轮询残留等；
+- `tests/test_jx13_input.py`：JX-13 遥控器手势与媒体键输入；
+- `tests/test_reader_logic.py`：纯逻辑函数——编码探测（UTF-16/UTF-8/GB18030）、中文避头尾换行（行尾开括号、行首标点禁则）、章节目录扫描、偏移校验。
+
+设备 / 驱动 / 固件兼容矩阵见 `docs/compatibility.md`。
+
 [8.8 英寸 USB 协议参考](https://github.com/phstudy/turing-smart-screen-cli) · [FFmpeg](https://ffmpeg.org/download.html)

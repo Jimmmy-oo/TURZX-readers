@@ -17,6 +17,8 @@ from PIL import Image
 PTR = C.c_void_p
 DWORD = W.DWORD
 BYTE = C.c_ubyte
+PIPE_TIMEOUT_MS = 1800
+DIRECTORY_IDLE_MS = 45
 
 def bind(dll, name, result, *args):
     function = getattr(dll, name)
@@ -48,6 +50,10 @@ def interface_paths():
     raise OSError("无法读取 Windows 的 WinUSB 接口列表。")
 
 def make_packet(command, payload, arguments=None):
+    if not isinstance(command, int) or not 0 <= command <= 255:
+        raise ValueError("USB 命令号须为 0–255 的整数。")
+    if not isinstance(payload, (bytes, bytearray)):
+        raise ValueError("USB 载荷须为字节序列。")
     clock = datetime.now()
     midnight = clock.replace(hour=0, minute=0, second=0, microsecond=0)
     header = bytearray(500)
@@ -97,6 +103,8 @@ def display_image(png):
     if struct.unpack_from(">II", png, 16) != (480, 1920) or len(png) > 524288:
         raise ValueError("页面须为 480 × 1920 像素，PNG 不超过 512 KiB。")
     reply = _transfer(102, png)
+    if len(reply) < 2:
+        raise OSError("图灵屏对页面的应答不完整。")
     if reply[1] != 0xC8:
         raise OSError(f"图灵屏拒绝页面（状态码 {reply[1]}）。")
 
@@ -147,7 +155,7 @@ class UsbSession:
         self.read = bind(usb, "WinUsb_ReadPipe", W.BOOL, PTR, BYTE, PTR, DWORD, C.POINTER(DWORD), PTR)
         initialize = bind(usb, "WinUsb_Initialize", W.BOOL, PTR, C.POINTER(PTR))
         query = bind(usb, "WinUsb_QueryPipe", W.BOOL, PTR, BYTE, BYTE, C.POINTER(PipeInfo))
-        policy = bind(usb, "WinUsb_SetPipePolicy", W.BOOL, PTR, BYTE, DWORD, DWORD, PTR)
+        self.set_policy = bind(usb, "WinUsb_SetPipePolicy", W.BOOL, PTR, BYTE, DWORD, DWORD, PTR)
         self.device = PTR()
         self.file = create(paths[0], 0xC0000000, 3, None, 3, 0x40000000, None)
         wincheck(self.file not in (None, PTR(-1).value), "打开图灵屏 USB（请先退出官方 TURZX）")
@@ -162,9 +170,9 @@ class UsbSession:
                     endpoints[bool(pipe.address & 0x80)] = pipe.address
             if len(endpoints) != 2:
                 raise OSError("没有找到图灵屏的收发端点。")
-            timeout = DWORD(1800)
+            timeout = DWORD(PIPE_TIMEOUT_MS)
             for endpoint in endpoints.values():
-                wincheck(policy(self.device, endpoint, 3, C.sizeof(timeout), C.byref(timeout)),
+                wincheck(self.set_policy(self.device, endpoint, 3, C.sizeof(timeout), C.byref(timeout)),
                          "设置图灵屏 USB 超时")
             self.input, self.output = endpoints[True], endpoints[False]
             self.response = C.create_string_buffer(512)
@@ -180,6 +188,35 @@ class UsbSession:
             self.close_file(self.file)
             self.file = None
 
+    def set_read_timeout(self, milliseconds):
+        timeout = DWORD(milliseconds)
+        wincheck(self.set_policy(self.device, self.input, 3, C.sizeof(timeout), C.byref(timeout)),
+                 "设置图灵屏 USB 读取超时")
+
+    def read_directory_reply(self, transferred):
+        data = bytearray()
+        shortened = False
+        try:
+            # A 99 poll can leave padded fragments and zero-length packets queued.
+            # Wait normally for the first packet, then read through to a short idle gap.
+            for index in range(64):
+                if not self.read(self.device, self.input, self.response, len(self.response),
+                                 C.byref(transferred), None):
+                    if index and C.get_last_error() in (121, 1460):
+                        return bytes(data)
+                    wincheck(False, "读取图灵屏 SD 卡目录")
+                part = self.response[:transferred.value].rstrip(b"\0")
+                # Directory fragments are text. Previous binary replies can share this pipe.
+                if part and min(part) >= 0x20:
+                    data.extend(part)
+                if index == 0:
+                    self.set_read_timeout(DIRECTORY_IDLE_MS)
+                    shortened = True
+            raise OSError("图灵屏 SD 卡目录应答超过读取上限。")
+        finally:
+            if shortened:
+                self.set_read_timeout(PIPE_TIMEOUT_MS)
+
     def exchange(self, command, packet, expect_reply, raw_reply):
         transferred = DWORD()
         wincheck(self.write(self.device, self.output, C.c_char_p(packet), len(packet),
@@ -188,6 +225,8 @@ class UsbSession:
             raise OSError(f"小屏命令未完整发送（{transferred.value}/{len(packet)} 字节）。")
         if not expect_reply:
             return None
+        if command == 99 and raw_reply:
+            return self.read_directory_reply(transferred)
         # Discard stale replies left by a previous controller or a failed transfer.
         for _ in range(28):
             wincheck(self.read(self.device, self.input, self.response, len(self.response),

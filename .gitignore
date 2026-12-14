@@ -1,5 +1,7 @@
 /reading-progress.json
 /reading-progress.tmp
+/.workbuddy/
+.pytest_cache/
 /88inchtheme/
 /theme/
 /video/

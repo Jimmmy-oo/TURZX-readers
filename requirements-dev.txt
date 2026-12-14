@@ -1,0 +1,6 @@
+# 测试依赖。先引用运行时依赖（Pillow / nrbf 等），再补充测试工具，
+# 保证在新环境只装本文件即可直接跑测试，不会缺 PIL / nrbf。
+# 安装：D:\Software\Python312\python.exe -m pip install -r requirements-dev.txt
+# 运行：D:\Software\Python312\python.exe -m pytest tests/ -v
+-r requirements.txt
+pytest==9.2.0

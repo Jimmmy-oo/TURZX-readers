@@ -35,13 +35,10 @@ def list_videos():
     received = bytearray()
     for _ in range(36):
         reply = _transfer(99, arguments=path_arguments(VIDEO_DIR), raw_reply=True)
-        part = reply.rstrip(b"\0")
-        if part:
-            received.extend(part)
+        if reply:
+            received.extend(reply)
         elif received:
             break
-        else:
-            time.sleep(.04)
     _, marker, names = received.decode("utf-8", errors="replace").partition("file:")
     if not marker:
         return ()
@@ -95,10 +92,9 @@ def ensure_video_folder():
     received = bytearray()
     for _ in range(22):
         response = _transfer(99, arguments=path_arguments(VIDEO_DIR), raw_reply=True)
-        received.extend(response.replace(b"\0", b""))
+        received.extend(response)
         if b"nodir-createdone" in received or b"dir:" in received or b"file:" in received:
             return
-        time.sleep(.03)
     # An empty directory can reply only with NUL padding. The subsequent
     # upload length check verifies whether the file was actually created.
 
@@ -193,7 +189,8 @@ class VideoStream:
                 raise OSError("本地动画文件已改变。")
             self.position += len(payload)
             final = self.position >= self.size
-            # Firmware 0029 acknowledges these writes with a zero-length packet.
+            # 固件 0029 对 121 写入的应答有两种形状：零长度包，或以 0x79 0xC8
+            # 开头的非空包。二者均视为成功，应答内容不校验（raw_reply=True）。
             _transfer(121, payload, arguments=struct.pack(">IB", len(payload), final), raw_reply=True)
             if final:
                 self.file.seek(0)
@@ -249,6 +246,11 @@ class Player:
             self.overlay_key = key
 
     def present(self, asset, key, encode, *, fps=24):
+        # 三级回退（由本方法 + 上层 fullscreen_theme.present 共同构成）：
+        # 1) SD 卡本地播放 + 实时数据叠加（首选）；
+        # 2) SD 不可用/叠加被固件停止 → USB H.264 流由小屏硬解；
+        # 3) 本方法返回 None（流也失败）→ 上层回退到电脑合成完整帧
+        #    （视频背景/内嵌背景图 + 实时数据，持续刷新逐帧发送）。
         if not self.sd_overlay_rejected and self.activate(asset):
             try:
                 first = self.overlay_key is None
