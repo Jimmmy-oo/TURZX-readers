@@ -26,9 +26,10 @@ _video_lock = Lock()
 def animation(full=False):
     return Image.open(FULL_ASSET if full else ASSET)
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=12)
 def font(size, bold=False):
-    return ImageFont.truetype(str(FONT_DIR / ("msyhbd.ttc" if bold else "msyh.ttc")), size)
+    from installation import system_font
+    return ImageFont.truetype(system_font(FONT_DIR,bold), size)
 
 @lru_cache(maxsize=1)
 def cpu_name():
@@ -70,7 +71,31 @@ def percent(value):
 def capacity(used, total):
     return "—" if used is None or total is None else f"{used:.1f} / {total:.1f} GB"
 
-def draw_dial(image, left, width, metrics=None, frame=0, *, background=True):
+def current_lyric(draw, left, width, text, sung):
+    if width == 1280:
+        lyric_text(draw, left + 174, 316, text, "#f4fbff", sung, top=36)
+    else:
+        lyric_text(draw, left + 361, 540, text, "#f4fbff", sung)
+
+
+@lru_cache(maxsize=96)
+def label_mask(value, size, bold, anchor, stroke):
+    # Only cache monochrome glyphs, never a full frame or book text.
+    face = font(size, bold)
+    x0, y0, x1, y1 = face.getbbox(value, anchor=anchor, stroke_width=stroke)
+    mask = Image.new("L", (x1-x0+4, y1-y0+4))
+    ImageDraw.Draw(mask).text((2-x0, 2-y0), value, font=face, anchor=anchor,
+                              stroke_width=stroke, fill=255)
+    return mask, x0-2, y0-2
+
+
+def gauge_label(draw, x, y, value, size, bold, anchor, ink, navy, stroke=1):
+    for width, color in ((stroke,navy),(0,ink)):
+        mask, left, top = label_mask(value, size, bold, anchor, width)
+        draw.bitmap((x+left,y+top), mask, fill=color)
+
+
+def draw_dial(image, left, width, metrics=None, frame=0, *, background=True, lyrics=None):
     metrics = metrics or Readings()
     if background:
         with _video_lock:
@@ -84,10 +109,8 @@ def draw_dial(image, left, width, metrics=None, frame=0, *, background=True):
     for x, y, label, value in ((226, 233, "内存", metrics.ram),
                                (640, 235, "CPU", metrics.cpu),
                                (1049, 231, "GPU", metrics.gpu)):
-        draw.text((left + x, y), percent(value), font=font(56, True),
-                  anchor="mm", fill=white, stroke_width=2, stroke_fill=navy)
-        draw.text((left + x, y + 48), label, font=font(19),
-                  anchor="mm", fill=cyan, stroke_width=1, stroke_fill=navy)
+        gauge_label(draw, left+x, y, percent(value), 56, True, "mm", white, navy, 2)
+        gauge_label(draw, left+x, y+48, label, 19, False, "mm", cyan, navy)
     arc = (left + 956, 148, left + 1140, 332)
     if metrics.gpu:
         draw.arc(arc, start=100, end=100 + 330 * metrics.gpu / 100, fill="#a91ecc", width=6)
@@ -97,10 +120,15 @@ def draw_dial(image, left, width, metrics=None, frame=0, *, background=True):
 
     gpu_name = metrics.gpu_name.removeprefix("NVIDIA GeForce ") if metrics.gpu_name else "GPU"
     if width == 1920:
-        draw_full_data(draw, metrics, gpu_name, cyan, white, navy)
+        draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics)
         return
-    draw.text((left + 24, 31), cpu_name(), font=font(25, True), anchor="lt", fill=cyan)
-    draw.text((left + 1254, 31), gpu_name, font=font(23, True), anchor="rt", fill=cyan)
+    if lyrics:
+        current, upcoming, sung = lyrics
+        current_lyric(draw, left, width, current, sung)
+        lyric_text(draw, left + 1106, 316, upcoming, "#acc4e7", top=36)
+    else:
+        draw.text((left + 24, 31), cpu_name(), font=font(25, True), anchor="lt", fill=cyan)
+        draw.text((left + 1254, 31), gpu_name, font=font(23, True), anchor="rt", fill=cyan)
     draw.text((left + 24, 418), "内存  " + capacity(metrics.ram_used, metrics.ram_total),
               font=font(22), anchor="lt", fill=cyan)
     draw.text((left + 1254, 418), "显存  " + capacity(metrics.vram_used, metrics.vram_total),
@@ -119,12 +147,51 @@ def speed(value):
         return f"{value / 1024**2:.1f} MB/s"
     return f"{value / 1024:.1f} KB/s"
 
-def draw_full_data(draw, metrics, gpu_name, cyan, white, navy):
+@lru_cache(maxsize=6)
+def lyric_mask(value, width, size):
+    face = font(size, True)
+    height = size+16
+    length = face.getlength(value)
+    if length <= 0:
+        return None, 0
+    original = int(length)+6
+    mask = Image.new("L", (original, height))
+    ImageDraw.Draw(mask).text((3, height//2), value, font=face, anchor="lm", fill=255)
+    if original > width:
+        mask = mask.resize((width, height), Image.Resampling.LANCZOS)
+    return mask, original
+
+
+@lru_cache(maxsize=8)
+def prefix_width(size, text):
+    return font(size, True).getlength(text)
+
+
+def lyric_text(draw, center, width, value, color, sung=0, *, top=40, size=28):
+    if not value:
+        return
+    value = value[:512]
+    mask, original = lyric_mask(value, width, size)
+    if mask is None:
+        return
+    point_size = size
+    size, height = mask.size
+    x = center - size//2
+    draw.bitmap((x, top), mask, fill=color)
+    if sung > 0:
+        n = min(int(sung), len(value))
+        a = prefix_width(point_size, value[:n])
+        b = prefix_width(point_size, value[:n+1])
+        cut = size if n == len(value) else round(size * (3+a+(b-a)*(sung-n)) / original)
+        if cut:
+            draw.bitmap((x, top), mask.crop((0, 0, cut, height)), fill="#24efff")
+
+
+def draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics=None):
     extra = metrics.extra or ExtraReadings()
 
     def text(x, y, value, size=20, *, bold=False, ink=cyan, anchor="lt"):
-        draw.text((x, y), value, font=font(size, bold), anchor=anchor, fill=ink,
-                  stroke_width=1, stroke_fill=navy)
+        gauge_label(draw, x, y, value, size, bold, anchor, ink, navy)
 
     def meter(label, value, x, y, bar_x, width=170):
         text(x, y, label, 16, bold=True)
@@ -136,10 +203,15 @@ def draw_full_data(draw, metrics, gpu_name, cyan, white, navy):
             if fill > 0:
                 draw.rectangle((bar_x + 2, y + 4, bar_x + 1 + fill, y + 11), fill="#50e5f6")
 
-    text(145, 55, "MODEL", 23, bold=True)
-    text(262, 55, cpu_name(), 25, bold=True)
-    text(1411, 55, "MODEL", 23, bold=True)
-    text(1531, 55, gpu_name[:20], 24, bold=True)
+    if lyrics:
+        current, upcoming, sung = lyrics
+        current_lyric(draw, 0, 1920, current, sung)
+        lyric_text(draw, 1550, 484, upcoming, "#acc4e7")
+    else:
+        text(145, 55, "MODEL", 23, bold=True)
+        text(262, 55, cpu_name(), 25, bold=True)
+        text(1411, 55, "MODEL", 23, bold=True)
+        text(1531, 55, gpu_name[:20], 24, bold=True)
     for label, y, usage in (("C", 44, extra.disk_c), ("D", 95, extra.disk_d)):
         text(1904, y, label + " " + percent(usage), 13 if usage == 100 else 14,
              bold=True, anchor="rt")

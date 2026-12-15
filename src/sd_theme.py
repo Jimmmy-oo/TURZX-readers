@@ -1,10 +1,12 @@
 """Playback of identified H.264 theme files from the TURZX microSD card."""
 
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 import re
 import struct
 import time
+import threading
 
 from turzx_usb import DeviceUnavailable, _transfer, clear_display, display_image
 
@@ -81,7 +83,21 @@ def native_clip(mode, flip):
         raise ValueError("未知的屏幕显示模式。")
     return ASSET_DIR / f"{mode}-{'flip' if flip else 'normal'}.h264"
 
+def smooth(asset):
+    if isinstance(asset,Path) and asset.parent==ASSET_DIR:
+        candidate=ASSET_DIR/"smooth"/asset.name
+        if candidate.is_file():
+            return candidate
+    return asset
+
+
 def video_name(asset):
+    stamp = asset.stat()
+    return _video_name(asset, stamp.st_size, stamp.st_mtime_ns)
+
+
+@lru_cache(maxsize=32)
+def _video_name(asset, size, mtime):
     with asset.open("rb") as file:
         digest = sha256()
         while chunk := file.read(CHUNK_SIZE):
@@ -99,10 +115,38 @@ def ensure_video_folder():
     # upload length check verifies whether the file was actually created.
 
 def install(asset, expected=None):
-    size = asset.stat().st_size
+    def blocks():
+        with asset.open("rb") as file:
+            while chunk:=file.read(CHUNK_SIZE):
+                yield chunk
+    size=asset.stat().st_size
     if not 0 < size < 24_000_000:
         raise OSError("用于 SD 卡播放的视频大小不在支持范围内。")
-    name = expected or video_name(asset)
+    return upload(expected or video_name(asset),size,blocks)
+
+
+def install_turn(clip):
+    """Explicit export only. Do not save personal artwork during normal playback."""
+    if not clip.done or clip.error or not 0<clip.st_size<=10*1024**2:
+        raise ValueError("唱片还未生成完毕")
+    if not storage()[0]:
+        raise OSError("小屏没有可用的 SD 卡。")
+    digest=sha256()
+    for frame in clip.frames:
+        digest.update(frame)
+    def blocks():
+        buf=bytearray()
+        for frame in clip.frames:
+            buf.extend(frame)
+            while len(buf)>=CHUNK_SIZE:
+                yield bytes(buf[:CHUNK_SIZE])
+                del buf[:CHUNK_SIZE]
+        if buf:
+            yield bytes(buf)
+    return upload("reader-vinyl-"+digest.hexdigest()[:14]+".h264",clip.st_size,blocks)
+
+
+def upload(name,size,blocks):
     path = owned_path(name)
     if remote_size(path) == size:
         return name
@@ -112,12 +156,15 @@ def install(asset, expected=None):
     ensure_video_folder()
     request(38, arguments=path_arguments(path), status=8, minimum=9)
     try:
-        with asset.open("rb") as file:
-            sent = 0
-            while chunk := file.read(CHUNK_SIZE):
-                sent += len(chunk)
-                header = struct.pack(">IIB", len(chunk), len(chunk), int(sent == size))
-                request(39, chunk, arguments=header)
+        sent = 0
+        for chunk in blocks():
+            sent += len(chunk)
+            if sent>size or not 0<len(chunk)<=CHUNK_SIZE:
+                raise OSError("动画文件发生变化")
+            header = struct.pack(">IIB", len(chunk), len(chunk), int(sent == size))
+            request(39, chunk, arguments=header)
+        if sent!=size:
+            raise OSError("动画长度错误")
     except DeviceUnavailable:
         raise
     except OSError as error:
@@ -201,12 +248,121 @@ class VideoStream:
         self.file.close()
 
 
+
+class PacedStream(VideoStream):
+    """Timed playback of an offline-encoded Annex B loop, no decoder on the host."""
+    AUD = b"\0\0\0\1\x09"
+    GROUP = 4
+
+    def next_deadline(self, due, count, now):
+        # Recover at most one delayed group. Check device depth before catching up.
+        return max(due + count/self.fps, now - self.GROUP/self.fps)
+
+    def __init__(self, asset, fps):
+        from live_video import units
+        self.fps = fps
+        self.error = None
+        self.rate = 0.
+        self.total = 0
+        self.stop_event = threading.Event()
+        self.worker = None
+        super().__init__(asset, fps)
+        self.units = units
+        # One small compressed loop replaces repeated disk reads. Large third
+        # party videos stay streamed. A vinyl Clip already owns its frame list.
+        self.cached=None
+        if isinstance(asset,Path) and 0<self.size<=768*1024:
+            try:
+                self.cached=tuple(units(self.file))
+                if not self.cached or not all(x.startswith(self.AUD) for x in self.cached):
+                    self.cached=None
+            except (OSError,ValueError):
+                self.file.close()
+                raise
+            finally:
+                if not self.file.closed:
+                    self.file.seek(0)
+
+    def run(self):
+        clock = time.perf_counter
+        origin = due = start = clock()
+        count = 0
+        try:
+            while not self.stop_event.is_set():
+                self.file.seek(0)
+                group = []
+                for unit in (self.cached or self.units(self.file)):
+                    if not unit.startswith(self.AUD):
+                        raise ValueError("未找到视频分帧标记")
+                    group.append(unit)
+                    if len(group) < self.GROUP:
+                        continue
+                    if not self.deliver(group, due):
+                        return
+                    now = clock()
+                    count += len(group)
+                    self.total += len(group)
+                    due = self.next_deadline(due, len(group), now)
+                    if now-start >= 2:
+                        self.rate = (count-len(group) if start==origin else count)/(now-start)
+                        count, start = 0, now
+                    group.clear()
+                if group:
+                    if not self.deliver(group, due):
+                        return
+                    self.total += len(group)
+                    count += len(group)
+                    due = self.next_deadline(due, len(group), clock())
+                if not self.total:
+                    raise ValueError("空视频")
+        except (OSError, ValueError) as exc:
+            self.error = exc
+
+    def deliver(self, group, due):
+        if self.stop_event.wait(max(0, due-time.perf_counter())):
+            return False
+        if self.total % 16 == 0 or time.perf_counter()-due > .045:
+            while request(122, status=None, minimum=9)[8] > 3:
+                if self.stop_event.wait(.02):
+                    return False
+                if time.perf_counter()-due > 1.5:
+                    raise OSError("小屏视频队列超时")
+        packet = b"".join(group)
+        for i in range(0,len(packet),self.block):
+            data = packet[i:i+self.block]
+            reply = _transfer(121, data, arguments=struct.pack(">IB",len(data),0), raw_reply=True)
+            if len(reply)>=2 and reply[0]==121 and reply[1]!=OK:
+                raise OSError("小屏拒绝视频")
+        return True
+
+    def pump(self):
+        if self.error:
+            raise self.error
+        if self.worker is None:
+            self.worker = threading.Thread(target=self.run, name="Theme32", daemon=True)
+            self.worker.start()
+        return 500
+
+    def close(self):
+        self.stop_event.set()
+        if self.worker:
+            self.worker.join()
+        self.cached=None
+        super().close()
+
+
+
 class Player:
     """Keeps either a device-local video or a compressed USB stream active."""
 
     def __init__(self):
         self.stream = None
         self.sd_overlay_rejected = False
+        self.delta = None
+        self.delta_config = None
+        self.delta_failed = set()
+        self.adaptive_sd = False
+        self.overlay_capable = None
         self.retry()
 
     def activate(self, asset):
@@ -219,11 +375,11 @@ class Player:
             if isinstance(asset, str):
                 name = asset
             else:
-                name = self.names.get(asset)
-                if name is None:
-                    if not storage()[0]:
-                        raise OSError("小屏没有可用的 SD 卡。")
-                    name = self.names[asset] = install(asset)
+                # Revalidate on each activation so an SD swap or local change
+                # cannot leave a stale filename in the session cache.
+                if not storage()[0]:
+                    raise OSError("小屏没有可用的 SD 卡。")
+                name = install(asset)
             play(name)
         except DeviceUnavailable:
             raise
@@ -242,16 +398,71 @@ class Player:
 
     def update_overlay(self, key, encode):
         if key != self.overlay_key:
-            display_image(encode())
+            png = encode()
+            digest = sha256(png).digest() if isinstance(png,bytes) else None
+            # Compare bytes after rendering, including quantized lyric progress.
+            # Invalidate on a stream change and commit only after firmware ACK.
+            if self.overlay_key is None or digest is None or digest != self.overlay_digest:
+                display_image(png)
+                self.overlay_digest = digest
             self.overlay_key = key
 
-    def present(self, asset, key, encode, *, fps=24):
-        # 三级回退（由本方法 + 上层 fullscreen_theme.present 共同构成）：
+    def differential(self, asset, key, encode, config):
+        from live_video import DeltaStream
+        if self.delta is None or self.stream_asset!=asset or self.delta_config!=config:
+            self.suspend()
+            root,backend=config
+            self.delta=DeltaStream(root,asset,backend,encode())
+            self.stream_asset=asset
+            self.delta_config=config
+            self.overlay_key=key
+        elif self.overlay_key!=key:
+            self.delta.latest=encode()
+            self.overlay_key=key
+        delay=self.delta.pump()
+        rate=self.delta.video.fps
+        return f"H.264 帧间差分 · {config[1]} · "+(f"{rate:.1f} FPS" if rate else "启动中"),delay
+
+    def can_combine(self):
+        # 0029 reports stopped immediately after any subsequent PNG update.
+        if self.overlay_capable is None:
+            from turzx_usb import panel_version
+            try:
+                version=panel_version()
+            except DeviceUnavailable:
+                raise
+            except OSError:
+                return False
+            self.overlay_capable=not version.endswith("_0029")
+        return self.overlay_capable
+
+    def present(self, asset, key, encode, *, fps=24, delta=None):
+        # 差分由编码器直接合成。分层播放时，0029 收到前景会停播 SD 视频。
+        # 其他素材的三级回退（由本方法 + 上层 fullscreen_theme.present 共同构成）：
         # 1) SD 卡本地播放 + 实时数据叠加（首选）；
         # 2) SD 不可用/叠加被固件停止 → USB H.264 流由小屏硬解；
         # 3) 本方法返回 None（流也失败）→ 上层回退到电脑合成完整帧
         #    （视频背景/内嵌背景图 + 实时数据，持续刷新逐帧发送）。
-        if not self.sd_overlay_rejected and self.activate(asset):
+        paced = fps == 32
+        if paced and asset.parent == ASSET_DIR:
+            converted = ASSET_DIR / "smooth" / asset.name
+            if converted.is_file():
+                asset = converted
+            else:
+                paced, fps = False, 24
+        eligible = paced and isinstance(asset,Path)
+        if eligible and delta and (asset,delta) not in self.delta_failed:
+            try:
+                return self.differential(asset,key,encode,delta)
+            except DeviceUnavailable:
+                raise
+            except (OSError,ValueError):
+                self.delta_failed.add((asset,delta))
+        if self.delta is not None:
+            self.suspend()
+        allow_sd = ((not paced and not self.adaptive_sd) or
+                    ((eligible or not paced) and self.adaptive_sd and self.can_combine()))
+        if allow_sd and not self.sd_overlay_rejected and self.activate(asset):
             try:
                 first = self.overlay_key is None
                 self.update_overlay(key, encode)
@@ -274,10 +485,16 @@ class Player:
         try:
             if self.stream_asset != asset:
                 self.suspend()
-                self.stream = VideoStream(asset, fps)
+                self.stream = (PacedStream if paced else VideoStream)(asset, fps)
                 self.stream_asset = asset
             self.update_overlay(key, encode)
             delay = self.stream.pump()
+            if paced:
+                rate = self.stream.rate
+                label = f"发送 {rate:.1f} FPS" if rate else "32 FPS 启动中"
+                if delta and (asset,delta) in self.delta_failed:
+                    label += " · 差分已回退"
+                return "小屏硬解动画 · " + label, delay
             return "小屏硬解动画 · 实时数据", delay
         except DeviceUnavailable:
             raise
@@ -286,17 +503,47 @@ class Player:
             self.suspend()
             return None
 
+    def standalone(self,asset):
+        asset=smooth(asset)
+        if self.active == asset and self.overlay_key is not None:
+            self.suspend()
+        if self.active == asset:
+            try:
+                self.verify()
+                return "SD 卡独立动画",5000
+            except DeviceUnavailable:
+                raise
+            except SdPlaybackStopped:
+                self.suspend()
+        if self.activate(asset):
+            return "SD 卡独立动画",5000
+        if self.stream_asset!=asset or self.overlay_key is not None or self.delta:
+            from turzx_usb import clear_overlay
+            self.suspend()
+            clear_overlay()
+            self.stream=PacedStream(asset,32)
+            self.stream_asset=asset
+        return "无可用 SD 动画 · USB 硬解",self.stream.pump()
+
     def leave_playing(self, asset):
+        asset=smooth(asset)
         if self.active != asset:
             self.failures.pop(asset, None)
             return self.activate(asset)
         if self.overlay_key is not None or not playback_flag():
             # Clearing the foreground after playback starts can clear the video.
-            play(asset if isinstance(asset, str) else self.names[asset])
+            play(asset if isinstance(asset, str) else video_name(asset))
             self.overlay_key = None
         return True
 
+    def close_delta(self):
+        if self.delta is not None:
+            delta,self.delta=self.delta,None
+            self.stream_asset=self.delta_config=self.overlay_key=None
+            delta.close()
+
     def suspend(self):
+        self.close_delta()
         if self.stream is not None:
             self.stream.close()
             self.stream = self.stream_asset = None
@@ -307,10 +554,17 @@ class Player:
         self.overlay_key = None
 
     def retry(self):
+        try:
+            self.close_delta()
+        except OSError:
+            pass
+        self.delta_failed.clear()
+        self.sd_overlay_rejected=False
+        self.overlay_capable=None
         if self.stream is not None:
             self.stream.close()
         self.stream = self.stream_asset = self.active = self.overlay_key = None
         self.verify_due = 0.0
-        self.names = {}
+        self.overlay_digest = None
         self.failures = {}
         self.stream_failures = set()

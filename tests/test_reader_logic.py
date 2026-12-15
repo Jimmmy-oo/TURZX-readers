@@ -183,3 +183,17 @@ def test_requested_number_parses_with_chapter_word():
 def test_requested_number_rejects_non_numeric():
     assert chapters.requested_number("abc") is None
     assert chapters.requested_number("") is None
+
+
+def test_sparse_chapter_offsets_with_long_lines_and_newlines(tmp_path):
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        path = tmp_path/"book.txt"
+        text = ("第1章 开始\r\n" + "甲乙丙\r\n"*3400
+                + "无"*8192+"第45章 行中\r第2章 相邻\n第3章 末尾")
+        path.write_bytes(text.encode(encoding))
+        marks = chapters.scan(path, encoding, _never())
+        assert [c.number for c in marks] == [1,2,3]
+        with path.open(encoding=encoding) as book:
+            for c in marks:
+                book.seek(c.offset)
+                assert book.readline().strip() == c.title

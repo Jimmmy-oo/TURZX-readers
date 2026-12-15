@@ -99,7 +99,7 @@ class Sensors:
             load = GpuUtilization()
             if self.util(self.gpu, C.byref(load)) == 0 and load.gpu <= 100:
                 gpu = int(load.gpu)
-            if now >= self.slow_gpu_due:
+            if full or now >= self.slow_gpu_due:
                 temp, vram = C.c_uint(), GpuMemory()
                 if self.temp(self.gpu, 0, C.byref(temp)) == 0 and temp.value <= 130:
                     degrees = int(temp.value)

@@ -85,9 +85,6 @@ class FullMonitor:
                           C.c_int, C.c_void_p, W.ULONG, C.c_void_p, W.ULONG)
         self.processors = (ProcessorPower * (os.cpu_count() or 1))()
         self.previous = None
-        self.volume_due = self.disk_due = 0.0
-        self.volume = None
-        self.disk = (None, None)
 
     def rates(self):
         index = W.DWORD()
@@ -113,12 +110,7 @@ class FullMonitor:
             if speeds:
                 frequency = max(speeds)
         upload, download = self.rates()
-        now = time.monotonic()
-        if now >= self.volume_due:
-            self.volume = audio_volume()
-            self.volume_due = now + 3
-        if now >= self.disk_due:
-            self.disk = disk_percent("C:\\"), disk_percent("D:\\")
-            self.disk_due = now + 20
-        return ExtraReadings(frequency, self.volume, upload, download, *self.disk,
+        # Sensors.sample already limits the entire fullscreen snapshot to 1 Hz.
+        disk_c, disk_d = disk_percent("C:\\"), disk_percent("D:\\")
+        return ExtraReadings(frequency, audio_volume(), upload, download, disk_c, disk_d,
                              time.strftime("%H:%M:%S"))

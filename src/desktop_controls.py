@@ -4,10 +4,30 @@ from collections import deque
 import ctypes as C
 from ctypes import wintypes as W
 from pathlib import Path
+from time import monotonic
+
+from jx13_input import Jx13Input, WM_INPUT, WM_INPUT_DEVICE_CHANGE
+from hotkeys import SWITCH
+from jx13_filter import LocalFilter
 
 WM_HOTKEY = 0x0312
+VOLUME_ID = 0x1313
+CHAPTER_ID = 0x1314
 WM_TRAY = 0x8051
 WM_REOPEN = 0x8052
+WM_DEVICECHANGE = 0x0219
+
+
+def panel_change(address):
+    # DEV_BROADCAST_DEVICEINTERFACE_W has a variable UTF-16 path at offset 28.
+    if not address:
+        return False
+    size,kind=(W.DWORD*2).from_address(address)
+    if kind!=5 or not 30<=size<=65536:
+        return False
+    name=C.wstring_at(address+28,(size-28)//2).lower()
+    return "usb#vid_1cbe&pid_0088#" in name
+
 WINDOW_TITLE = "图灵智显小说阅读器"
 WINDOW_CLASS = "TurzxReader.Desktop.88"
 INSTANCE_NAME = r"Local\TURZX.Reader.88"
@@ -28,6 +48,29 @@ def bind(dll, name, result, *args):
 find_window = bind(user, "FindWindowW", W.HWND, W.LPCWSTR, W.LPCWSTR)
 post = bind(user, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 close_handle = bind(kernel, "CloseHandle", W.BOOL, W.HANDLE)
+message_time = bind(user, "GetMessageTime", W.DWORD)
+register_key = bind(user, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
+unregister_key = bind(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
+
+
+class VolumeMatch:
+    """Pair only the JX-13 consumer report and hotkey from the same Windows tick."""
+    def __init__(self):
+        self.remote = deque(maxlen=32)
+        self.pending = deque()
+
+    def flush(self, now):
+        while self.remote and now - self.remote[0][1] > 1:
+            self.remote.popleft()
+        forward = 0
+        while self.pending and now - self.pending[0][1] >= 0.025:
+            tick, _ = self.pending.popleft()
+            match = next((item for item in self.remote if item[0] == tick), None)
+            if match is None:
+                forward += 1
+            else:
+                self.remote.remove(match)
+        return forward
 
 
 def single_instance():
@@ -65,9 +108,19 @@ class IconData(C.Structure):
 
 
 class DesktopControls:
-    def __init__(self, root, on_open, on_exit, on_key):
+    def __init__(self, root, on_open, on_exit, on_key, *, enable_remote=True):
+        self.on_mode = self.on_resume = self.on_panel = None
         self.root, self.on_open, self.on_exit, self.on_key = root, on_open, on_exit, on_key
         self.keys = {}
+        self.on_chapter = None
+        self.chapter_registered = False
+        self.jx13 = None
+        self.remote_enabled = enable_remote
+        self.local_filter = LocalFilter() if enable_remote else None
+        self.volume = VolumeMatch()
+        self.volume_registered = False
+        self.refresh_media = True
+        self.pad = None
         self.events = deque()
         self.closed = False
         self.instance = bind(kernel, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
@@ -88,6 +141,13 @@ class DesktopControls:
                                   None, None, self.instance, None)
         if not self.hwnd:
             raise C.WinError(C.get_last_error())
+        # Only register for WinUSB device interfaces; ignore other peripherals.
+        from uuid import UUID
+        import struct
+        blob = C.create_string_buffer(struct.pack("<III16sI",32,5,0,
+            UUID("dee824ef-729b-4a0e-9c14-b7117d33a817").bytes_le,0))
+        self.notification=bind(user,"RegisterDeviceNotificationW",W.HANDLE,
+                               W.HANDLE,C.c_void_p,W.DWORD)(self.hwnd,blob,0)
         load_image = bind(user, "LoadImageW", W.HANDLE, W.HINSTANCE, W.LPCWSTR, W.UINT,
                           C.c_int, C.c_int, W.UINT)
         path = Path(__file__).with_name("reader.ico")
@@ -98,10 +158,44 @@ class DesktopControls:
                              tip=WINDOW_TITLE)
         self.notify = bind(shell, "Shell_NotifyIconW", W.BOOL, W.DWORD, C.POINTER(IconData))
         self.restore_icon()
+        try:
+            if enable_remote:
+                self.jx13 = Jx13Input(user, bind, self.hwnd)
+        except OSError:
+            pass
+        self.sync_media()
         self.timer = root.after(70, self.dispatch)
+
+    def sync_media(self):
+        self.refresh_media = False
+        present = self.jx13 is not None and self.jx13.media_present()
+        if present and not self.volume_registered:
+            self.volume_registered = bool(register_key(self.hwnd, VOLUME_ID, 0, 0xAE))
+        elif not present and self.volume_registered:
+            unregister_key(self.hwnd, VOLUME_ID)
+            self.volume_registered = False
+
+    def forward_volume(self, now):
+        # Route unrelated volume presses to the shell without reinjecting a hotkey.
+        for _ in range(self.volume.flush(now)):
+            self.default_proc(self.hwnd, 0x0319, self.hwnd, 9 << 16)
+
+    def show_notice(self, text):
+        if self.in_tray:
+            notice = IconData(size=C.sizeof(IconData), hwnd=self.hwnd, id=1,
+                              flags=16, title="图显阅读器 · AI", info=text, info_flags=0x11)
+            self.notify(1, C.byref(notice))
 
     def restore_icon(self):
         self.in_tray = bool(self.notify(0, C.byref(self.icon)))
+
+    def set_chapter_key(self, enabled):
+        # The tray shortcut has a separate lifetime from the mode-specific keys.
+        if enabled and not self.chapter_registered:
+            self.chapter_registered = bool(register_key(self.hwnd, CHAPTER_ID, 0x4002, ord("G")))
+        elif not enabled and self.chapter_registered:
+            unregister_key(self.hwnd, CHAPTER_ID)
+            self.chapter_registered = False
 
     def set_keys(self, bindings, *, partial=False):
         previous = self.keys.copy()
@@ -128,6 +222,24 @@ class DesktopControls:
     def window_proc(self, hwnd, msg, wparam, lparam):
         # Windows can dispatch this while Tcl is handling another native message.
         # Save only the data here and let the next Tk timer handle it.
+        if self.jx13 is not None:
+            if msg == WM_INPUT:
+                for action in self.jx13.actions(lparam):
+                    if action == SWITCH and self.volume_registered:
+                        self.volume.remote.append((message_time(), monotonic()))
+                    self.events.append((WM_INPUT, action, 0))
+            elif msg == WM_INPUT_DEVICE_CHANGE:
+                self.jx13.forget(lparam)
+                self.refresh_media = True
+        if msg==WM_DEVICECHANGE and wparam in (0x8000,0x8004) and panel_change(lparam):
+            self.events.append((msg,wparam,0))
+            return 1
+        if msg == 0x0218 and wparam in (6,7,18):  # WM_POWERBROADCAST resume
+            self.events.append((msg,wparam,0))
+            return 1
+        if msg == WM_HOTKEY and wparam == VOLUME_ID:
+            self.volume.pending.append((message_time(), monotonic()))
+            return 0
         if msg in (WM_HOTKEY, WM_TRAY, WM_REOPEN) or msg == self.taskbar_created:
             self.events.append((msg, wparam, lparam))
             return 0
@@ -136,10 +248,26 @@ class DesktopControls:
     def dispatch(self):
         self.timer = None
         try:
+            if self.refresh_media:
+                self.sync_media()
+            if self.volume.pending:
+                self.forward_volume(monotonic())
+            if self.local_filter is not None:
+                for action in self.local_filter.poll():
+                    self.events.append((WM_INPUT, action, 0))
             while self.events and not self.closed:
                 msg, action, button = self.events.popleft()
-                if msg == WM_HOTKEY:
+                if msg == 0x0218 and self.on_resume:
+                    self.on_resume()
+                elif msg==WM_DEVICECHANGE and self.on_panel:
+                    self.on_panel(action==0x8000)
+                elif msg == WM_HOTKEY and action == CHAPTER_ID:
+                    if self.chapter_registered and self.on_chapter:
+                        self.on_chapter()
+                elif msg == WM_HOTKEY:
                     self.on_key(action)
+                elif msg == WM_INPUT:
+                    self.on_key(action, remote=True)
                 elif msg == WM_REOPEN or msg == WM_TRAY and button == 0x0202:
                     self.on_open()
                 elif msg == WM_TRAY and button == 0x0205:
@@ -149,6 +277,21 @@ class DesktopControls:
         finally:
             if not self.closed:
                 self.timer = self.root.after(70, self.dispatch)
+
+    def toggle_pad(self):
+        if self.pad:
+            self.pad.destroy()
+            self.pad = None
+            return
+        import tkinter as tk
+        pad = self.pad = tk.Toplevel(self.root)
+        pad.title("JX-13 防误点区")
+        pad.attributes("-topmost", True)
+        pad.geometry("260x105")
+        pad.protocol("WM_DELETE_WINDOW", self.toggle_pad)
+        tk.Label(pad, text="JX-13  防误点区\n将鼠标停在这里再翻页",
+                 bg="#142336", fg="#bde9ef", font=("Microsoft YaHei", 11),
+                 justify="center").pack(fill="both", expand=True)
 
     def menu(self):
         popup = bind(user, "CreatePopupMenu", W.HMENU)()
@@ -162,6 +305,16 @@ class DesktopControls:
                      C.c_int, W.HWND, C.c_void_p)
         try:
             append(popup, 0, 1, "打开阅读器")
+            if self.on_chapter:
+                hint = "\tCtrl+G" if self.chapter_registered else ""
+                append(popup, 0, 4, "跳转章节" + hint)
+            if self.on_mode:
+                append(popup,0x800,0,None)
+                for i,name in enumerate(("全屏监控","小说阅读","黑胶音乐","AI 任务"),10):
+                    append(popup,0,i,name)
+                append(popup,0x800,0,None)
+            if self.remote_enabled:
+                append(popup, 0, 3, ("关闭" if self.pad else "打开") + " JX-13 防误点区")
             append(popup, 0, 2, "退出阅读器")
             point = W.POINT()
             cursor(C.byref(point))
@@ -174,12 +327,33 @@ class DesktopControls:
             self.on_open()
         elif selected == 2:
             self.on_exit()
+        elif selected == 4 and self.on_chapter:
+            self.on_chapter()
+        elif selected == 3 and self.remote_enabled:
+            self.toggle_pad()
+        elif self.on_mode and 10<=selected<=13:
+            self.on_mode(("fullscreen","reading","music","ai")[selected-10])
 
     def close(self):
         self.closed = True
+        if self.local_filter is not None:
+            self.local_filter.set_reading(False)
         if self.timer is not None:
             self.root.after_cancel(self.timer)
+        self.set_chapter_key(False)
         self.clear_keys()
+        if self.volume_registered:
+            unregister_key(self.hwnd, VOLUME_ID)
+            self.volume_registered = False
+        self.forward_volume(monotonic() + 0.03)
+        if self.pad:
+            self.toggle_pad()
+        if self.jx13 is not None:
+            self.jx13.close()
+            self.jx13 = None
+        if self.notification:
+            bind(user,"UnregisterDeviceNotification",W.BOOL,W.HANDLE)(self.notification)
+            self.notification=None
         self.notify(2, C.byref(self.icon))
         bind(user, "DestroyWindow", W.BOOL, W.HWND)(self.hwnd)
         bind(user, "UnregisterClassW", W.BOOL, W.LPCWSTR, W.HINSTANCE)(

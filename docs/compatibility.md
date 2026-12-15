@@ -19,6 +19,8 @@
 
 ### 2.1 驱动要求
 
+安装包会检测 WinUSB 接口及收发端点。实测设备的兼容 ID 是 `USB\MS_COMP_WINUSB`，Windows 可以[自动加载 WinUSB](https://learn.microsoft.com/windows-hardware/drivers/usbcon/winusb-installation)。TURZX V4.2.1.5 中的 TURZX_display_driver.inf 仅列出 1A86:AD10 至 AD13 的显示设备，与本程序使用的 1CBE:0088 不匹配。
+
 设备必须挂载为 **WinUSB** 设备，软件通过 `winusb.dll` 直接读写。若系统将设备识别为普通串口（如 CH340 串口屏）或仍由官方 TURZX 软件驱动占用，软件会无法打开设备并提示：
 
 - 「找不到图灵屏。请连接 USB，并将小屏切回 USB 副屏模式。」
@@ -28,7 +30,7 @@
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| 找不到设备 | 未装 WinUSB 驱动，或设备被识别为串口 | 安装与 `1CBE:0088` 匹配的 WinUSB 驱动（可用 Zadig 选择该 VID:PID 后替换为 WinUSB） |
+| 找不到设备 | 未装 WinUSB 驱动，或设备被识别为串口 | 先核对硬件 ID、兼容 ID 与 USB 模式。确认兼容后在设备管理器更新驱动，从系统的兼容驱动列表中选择 WinUSB Device。不要强制替换其他 USB 设备驱动 |
 | 打开失败、提示先退出官方 TURZX | 官方软件仍独占设备句柄 | 退出官方 TURZX 软件后重试 |
 | 检测到多块同型号屏幕 | 同时插入多块 `1CBE:0088` | 只保留要阅读的那块，或见第 4 节 |
 | USB 写入超时 | 设备被其他程序控制，或 USB 供电不稳 | 重连 USB，确保无其他程序占用 |

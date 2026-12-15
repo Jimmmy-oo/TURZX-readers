@@ -453,7 +453,7 @@ def ffmpeg_prefix(exe):
 
 def cache_video(root, theme, flip):
     digest = sha256(theme.signature.encode("ascii"))
-    digest.update(b"wire-v5-flip" if flip else b"wire-v5-normal")
+    digest.update(b"wire-v6-flip" if flip else b"wire-v6-normal")
     if theme.media:
         with theme.media.open("rb") as stream:
             while block := stream.read(262144):
@@ -475,9 +475,9 @@ def cache_video(root, theme, flip):
                 decoration.save(stream, "PNG")
                 poster_data = stream.getvalue()
             argv += ["-f", "image2pipe", "-i", "pipe:0", "-filter_complex",
-                     f"[0:v]{filters}[bg];[bg][1:v]overlay=eof_action=repeat,{rotation},fps=20"]
+                     f"[0:v]{filters}[bg];[bg][1:v]overlay=eof_action=repeat,{rotation},framerate=fps=32"]
         else:
-            argv += ["-vf", f"{filters},{rotation},fps=20"]
+            argv += ["-vf", f"{filters},{rotation},framerate=fps=32"]
     else:
         rotation = Image.Transpose.ROTATE_270 if flip else Image.Transpose.ROTATE_90
         with io.BytesIO() as stream:
@@ -489,7 +489,7 @@ def cache_video(root, theme, flip):
     try:
         subprocess.run([*argv, "-an", "-threads", "2", "-c:v", "libx264", "-preset", "veryfast",
                         "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-crf", "24",
-                        "-maxrate", "2200k", "-bufsize", "4400k", "-f", "h264", "-y", str(staging)],
+                        "-x264-params", "aud=1", "-maxrate", "2200k", "-bufsize", "4400k", "-f", "h264", "-y", str(staging)],
                        input=poster_data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        check=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
         if not 0 < staging.stat().st_size < 24_000_000:

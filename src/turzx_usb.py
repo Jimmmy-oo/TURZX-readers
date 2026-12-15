@@ -49,6 +49,19 @@ def interface_paths():
             return [p for p in paths[:].split("\0") if r"\usb#vid_1cbe&pid_0088#" in p.lower()]
     raise OSError("无法读取 Windows 的 WinUSB 接口列表。")
 
+@lru_cache(maxsize=1)
+def crypto_api():
+    cng = C.WinDLL("bcrypt")
+    status = W.ULONG
+    open_alg = bind(cng, "BCryptOpenAlgorithmProvider", status, C.POINTER(PTR), W.LPCWSTR, W.LPCWSTR, DWORD)
+    set_prop = bind(cng, "BCryptSetProperty", status, PTR, W.LPCWSTR, PTR, DWORD, DWORD)
+    make_key = bind(cng, "BCryptGenerateSymmetricKey", status, PTR, C.POINTER(PTR), PTR, DWORD, PTR, DWORD, DWORD)
+    encrypt = bind(cng, "BCryptEncrypt", status, PTR, PTR, DWORD, PTR, PTR, DWORD, PTR, DWORD, C.POINTER(DWORD), DWORD)
+    destroy = bind(cng, "BCryptDestroyKey", status, PTR)
+    close = bind(cng, "BCryptCloseAlgorithmProvider", status, PTR, DWORD)
+    return open_alg, set_prop, make_key, encrypt, destroy, close
+
+
 def make_packet(command, payload, arguments=None):
     if not isinstance(command, int) or not 0 <= command <= 255:
         raise ValueError("USB 命令号须为 0–255 的整数。")
@@ -67,14 +80,7 @@ def make_packet(command, payload, arguments=None):
         header[8:8 + len(arguments)] = arguments
     # DES-CBC is the panel's transport format. The public protocol key is also its IV.
     key_bytes = b"slv3tuzx"
-    cng = C.WinDLL("bcrypt")
-    status = W.ULONG
-    open_alg = bind(cng, "BCryptOpenAlgorithmProvider", status, C.POINTER(PTR), W.LPCWSTR, W.LPCWSTR, DWORD)
-    set_prop = bind(cng, "BCryptSetProperty", status, PTR, W.LPCWSTR, PTR, DWORD, DWORD)
-    make_key = bind(cng, "BCryptGenerateSymmetricKey", status, PTR, C.POINTER(PTR), PTR, DWORD, PTR, DWORD, DWORD)
-    encrypt = bind(cng, "BCryptEncrypt", status, PTR, PTR, DWORD, PTR, PTR, DWORD, PTR, DWORD, C.POINTER(DWORD), DWORD)
-    destroy = bind(cng, "BCryptDestroyKey", status, PTR)
-    close = bind(cng, "BCryptCloseAlgorithmProvider", status, PTR, DWORD)
+    open_alg, set_prop, make_key, encrypt, destroy, close = crypto_api()
     algorithm, key = PTR(), PTR()
     cngcheck(open_alg(C.byref(algorithm), "DES", None, 0), "打开图灵屏协议加密")
     try:

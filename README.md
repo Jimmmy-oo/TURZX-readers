@@ -1,53 +1,55 @@
 # 图显阅读器
 
-Windows 上的图灵智显 8.8 英寸阅读器和硬件监控工具。双击 TurzxReader.exe 可运行。请保留同目录的 _internal。软件直接连接 USB 小屏。
+[下载 Windows x64 安装包](https://github.com/Jimmmy-oo/TURZX-readers/releases/download/v0.2.0/TurzxReader-0.2.0-windows-x64-Setup.exe) · [版本记录与 SHA-256](https://github.com/Jimmmy-oo/TURZX-readers/releases) · [设备兼容性](docs/compatibility.md)
 
-## 全屏主题
+直接控制图灵智显 8.8 英寸横屏（1920 × 480，USB `1CBE:0088`）。支持全屏监控、小说阅读、黑胶音乐和 AI 任务。安装包包含运行库、默认动态主题、H.264 动画和 FFmpeg。普通使用无需安装 Python 或官方 TURZX。
 
-把 8.8 英寸主题包解压到软件目录，可保留外层 88inchtheme 文件夹。程序也识别直接放在软件目录下的 theme 和 video 文件夹。
+## 安装和连接
+
+1. 使用 Windows 10 1809 或更高版本的 x64 系统。退出官方 TURZX 和其他占用小屏的软件，连接 USB 数据线，切到 USB 副屏模式。
+2. 运行 Setup，选择当前用户可写的安装目录。桌面快捷方式默认开启，登录自启和 JX-13 默认关闭。安装完成页会报告 WinUSB 连接结果。尚未连接时也可安装，之后程序会尝试重连。
+3. 使用 JX-13 时，勾选安装选项后在 Windows 蓝牙设置中配对。可在偏好设置中打开防误点区。安装包不安装键鼠过滤驱动，部分手势仍可能触发鼠标事件。重新运行安装包可更改选项。
+4. 覆盖安装前请从托盘退出。升级和卸载保留阅读进度与个人文件。旧便携版用户可先复制 `reading-progress.json` 到新安装目录，避免两份程序同时自启。
+
+本机识别到的兼容 ID 为 `USB\MS_COMP_WINUSB`，Windows 可[自动加载 WinUSB](https://learn.microsoft.com/windows-hardware/drivers/usbcon/winusb-installation)。安装向导只检测连接，不强制替换驱动。非中文 Windows 若缺少中文字体，请在系统语言选项中添加简体中文。
+
+## 模式和快捷键
+
+| 功能 | 用法 |
+| --- | --- |
+| 全屏监控 | 查看 CPU、GPU、内存、显存、磁盘和网络等。可用数据取决于硬件及驱动。 |
+| 小说 | 打开 TXT 或无加密 EPUB。支持按章跳转、关键词搜索、2–9 行滚动、阅读配色和 180° 翻转。 |
+| 黑胶音乐 | 另装洛雪音乐，在本机开启开放 API，端口 23330。封面、逐字歌词和译文取决于歌曲数据。 |
+| AI 任务 | 在本机读取 Codex 和 Antigravity 的任务状态。全屏与小说模式可分别选择歌词、AI 状态或关闭叠加。 |
+| End、↑、↓ | End 切换全屏和小说，方向键仅在阅读时全局占用。 |
+| Ctrl + G | 主窗口内定位章节输入框，收到托盘后全局呼出跳章小窗。Enter 确认，Esc 取消。 |
+| × | 隐藏窗口，保留小屏当前模式。托盘右键可切换模式、跳章或彻底退出。 |
+
+## 扩展主题
+
+可选的官方主题包与字体需自行提供。将文件按以下结构放入安装目录，打开「管理主题」并选择「刷新主题」。
 
 ```text
 TurzxReader.exe
+_internal/
+tools/ffmpeg.exe
 88inchtheme/
   theme/4801920/*.turtheme
   video/4801920/*.mp4
   video/4801920/*.h264
-tools/ffmpeg.exe
+theme-fonts/
 ```
 
-在主窗口的「全屏主题」下拉列表选择。旁边的「翻转 180°」单独控制全屏主题方向，小说区有自己的翻转设置。运行期间添加主题后，可在「显示」菜单刷新本地主题。主题解析使用原布局、内嵌图片和关联视频。全屏主题优先由小屏从 SD 卡播放背景动画，电脑发送 CPU、GPU、内存、显存、GPU 温度和网速等实时数据层。SD 卡不可用或固件会在叠加时停止 SD 播放，电脑改送本地缓存的压缩 H.264，由小屏解码。小屏无法解码时回退到电脑合成。原生横屏视频会先校正到主题图层的方向。只有动画的主题也会显示基本监控数据。原生主题文字沿用原始字号、文字基线和左中右对齐。可以把已有的原厂字体文件放在软件目录的 theme-fonts 文件夹。缺少字体时使用 Windows 字体。部分仪表样式和本机没有数据来源的字段仍可能与原主题有差异。
+优先复用 SD 卡动画。卡不可用或固件不支持叠加时，可改由电脑传输 H.264 视频。选择「读取 SD 卡」可浏览卡内视频，纯动画播放不叠加监控。第三方主题的布局、字体和部分仪表可能与官方软件有差异。
 
-电脑运行阅读器时显示实时监控。SD 卡上缓存主题背景供退出后独立播放，已有缓存直接复用，首次写入时核验长度。导入视频首次生成 SD 缓存和回退到电脑播放时使用 FFmpeg，放在 tools/ffmpeg.exe 或 PATH 中。软件会在本地保留生成过的 .theme-cache。
+## 开发与验证
 
-「显示 → 读取 SD 卡视频」会列出卡上已有的 H.264 文件。直接选用此列表中的文件会沿用视频编码时的方向。直接选择 SD 视频时暂停硬件采样，按独立视频播放。
+在 Windows x64 上使用 Python 3.12 和 PowerShell。仓库中的 `_internal` 包含构建用默认资源。直接运行仓库 EXE 时保留该目录，另行提供 `tools/ffmpeg.exe`。安装版已包含视频组件。
 
-## 阅读和托盘
-
-- **↑ / ↓** 仅在阅读模式全局按行滚动，可在窗口设置 2–9 行，默认 5 行。切回全屏会释放这两个键。
-- **End** 在所选全屏主题和阅读模式之间切换。小屏解码动画时，阅读区仅在翻页、排版设置或仪表读数改变时更新。
-- **×** 收到托盘，小屏保持当前阅读或全屏模式，全局快捷键继续可用。右键托盘图标退出后释放快捷键，SD 卡可用时保留所选全屏背景。
-- **Ctrl+G** 跳章，底色可选羊皮纸、白色、黑色和护眼绿。进度和设置写入 EXE 同目录的 reading-progress.json。
-- 加 **--tray** 可从托盘启动并恢复上次的显示模式。启动时暂被占用的快捷键会自动重试。USB 断开后会自动尝试恢复当前显示模式。
-
-## 从源码构建
-
-使用 Windows Python 3.12，安装 requirements.txt 中的依赖，然后运行 build.ps1。生成文件位于 dist/TurzxReader。内置默认画面和程序资源取自仓库现有的 _internal。额外的官方主题包、FFmpeg 程序和阅读进度由使用者自行在本地配置。
-
-## 运行测试
-
-测试不依赖真机，通过模拟传输覆盖协议编解包、命令路径与纯逻辑函数。使用 Windows Python 3.12（`D:\Software\Python312\python.exe`），先安装测试依赖再运行：
-
-```text
+```powershell
 python -m pip install -r requirements-dev.txt
-python -m pytest tests/ -v
+python -m pytest tests -q
+.\build.ps1
 ```
 
-覆盖范围：
-
-- `tests/test_protocol.py`：协议编解包（`make_packet`）、102 PNG、121 H.264 流、111/112 停止顺序、断线重连、SD 叠加停播回退、目录轮询残留等；
-- `tests/test_jx13_input.py`：JX-13 遥控器手势与媒体键输入；
-- `tests/test_reader_logic.py`：纯逻辑函数——编码探测（UTF-16/UTF-8/GB18030）、中文避头尾换行（行尾开括号、行首标点禁则）、章节目录扫描、偏移校验。
-
-设备 / 驱动 / 固件兼容矩阵见 `docs/compatibility.md`。
-
-[8.8 英寸 USB 协议参考](https://github.com/phstudy/turing-smart-screen-cli) · [FFmpeg](https://ffmpeg.org/download.html)
+[制作安装包](installer/README.md) · [USB 协议参考](https://github.com/phstudy/turing-smart-screen-cli) · [FFmpeg 项目](https://ffmpeg.org/)
