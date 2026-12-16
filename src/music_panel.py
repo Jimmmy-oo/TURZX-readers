@@ -98,10 +98,10 @@ def track_header(status,title,singer,album="",data=""):
             d.arc(r,angle+9,angle+19,fill="#505157")
     d.ellipse((136,126,364,354),outline=accent,width=2)
     d.line((954,62,954,418),fill=edge,width=1)
-    name={"playing":"正在播放","paused":"已暂停","stoped":"已停止","error":"播放出错"}.get(status,"等待洛雪")
+    name={"playing":"正在播放","paused":"已暂停","stoped":"已停止","error":"播放出错"}.get(status,"等待播放")
     d.ellipse((497,76,507,86),fill=accent)
-    d.text((522,80),"LX MUSIC    /    "+name,font=font(20,True),fill=accent,anchor="lm")
-    fit(d,(495,162),title or "洛雪音乐",422,43,WHITE,True)
+    d.text((522,80),"MUSIC    /    "+name,font=font(20,True),fill=accent,anchor="lm")
+    fit(d,(495,162),title or "自动识别播放器",422,43,WHITE,True)
     fit(d,(496,225),singer or "—",418,27,accent)
     fit(d,(496,276),album,418,21,MUTED)
     d.rounded_rectangle((496,355,903,360),3,fill=edge)
@@ -180,7 +180,7 @@ def render_music(view, details=None, message="", *, economical=False, foreground
         line(deck,following,380+rise,32,MUTED,accent,hue,alpha=.35+.65*ease)
     else:
         line(deck,"暂无同步歌词" if status in ("playing","paused") else "等待音乐播放",213,44,WHITE,accent,hue)
-        line(deck,"请开启洛雪本机开放 API" if not status else album,291,26,MUTED,accent,hue)
+        line(deck,"洛雪开放 API 或 Windows 音乐会话" if not status else album,291,26,MUTED,accent,hue)
     return banner(deck,message,1432,444)
 
 

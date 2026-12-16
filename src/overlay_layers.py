@@ -70,12 +70,13 @@ class Layers:
         self.page_key = self.dial_key = self.line_key = None
         self.page = self.body = self.band = self.line = None
 
-    def encode(self, metrics, flip, lyrics, notice, fallback, book=None, page_factory=None):
+    def encode(self, metrics, flip, lyrics, notice, fallback, book=None, page_factory=None,
+               *, static_caption=False):
         if not book and not lyrics:
             self.clear()
             return fallback()
         try:
-            data = self.compose(metrics,flip,lyrics,notice,book,page_factory)
+            data = self.compose(metrics,flip,lyrics,notice,book,page_factory,static_caption)
             if len(data) <= 524288:
                 return data
         except (ValueError,zlib.error):
@@ -83,31 +84,33 @@ class Layers:
         self.clear()
         return fallback()
 
-    def compose(self, metrics, flip, lyrics, notice, book, page_factory):
+    def compose(self, metrics, flip, lyrics, notice, book, page_factory, static_caption=False):
         width = 1280 if book else 1920
         if book:
-            key = (book[:3],flip)
+            key = (book[:3],book[4:],flip)
             if self.page_key != key:
-                self.page = pack(page_factory(*book[:3]),flip,3)
+                self.page = pack(page_factory(*book[:3],*book[4:]),flip,3)
                 self.page_key = key
         else:
             self.page_key = self.page = None
 
         visible = reading_metrics(metrics, lyrics) if book else metrics
-        key = (width,flip,visible,notice,lyrics[1] if lyrics else None)
+        # Only timed lyrics need an uncompressed strip for word highlighting.
+        animated = bool(lyrics) and not static_caption
+        rest = ("",lyrics[1],0) if animated else lyrics
+        key = (width,flip,visible,notice,animated,rest)
         if key != self.dial_key:
             dial = Image.new("RGBA",(width,HEIGHT))
-            rest = ("",lyrics[1],0) if lyrics else None
             theme_panel.draw_dial(dial,0,width,metrics,None,background=False,lyrics=rest)
             banner(dial,notice,width//2)
-            split = (352 if book else 640) if lyrics else 0
+            split = (352 if book else 640) if animated else 0
             self.band = dial.crop((0,0,split,HEIGHT)) if split else None
             self.line = self.line_key = None
             self.body = pack(dial.crop((split,0,width,HEIGHT)) if split else dial,flip)
             self.dial_key = key
 
         parts = [self.body]
-        if lyrics:
+        if animated:
             line = (lyrics[0],lyrics[2])
             if self.line_key != line:
                 layer = self.band.copy()

@@ -50,7 +50,7 @@ class FullscreenTheme:
     def open(self, key, flip):
         self.reset()
         kind, source = key
-        if kind == "sd":
+        if kind == "sd" or (kind == "loop" and source is not None):
             self.asset = source
         elif kind == "file":
             self.theme = Theme(source)
@@ -98,7 +98,8 @@ class FullscreenTheme:
                     return self.encode_overlay(self.image(metrics, None, overlay=True, second=second), flip)
                 if self.theme is not None:
                     return original()
-                return self.layers.encode(metrics, flip, self.caption, self.notice, original)
+                return self.layers.encode(metrics, flip, self.caption, self.notice, original,
+                                          static_caption=bool(ai_pair))
 
             native = self.player.present(
                 self.asset, (metrics, self.caption, self.notice) if self.theme is None else (metrics,self.notice,second),

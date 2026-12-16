@@ -46,7 +46,7 @@ def list_videos():
         return ()
     found = set()
     for name in names.split("/"):
-        filename = name.strip()
+        filename = name
         if not filename or "\ufffd" in filename:
             continue
         try:
@@ -93,16 +93,38 @@ def smooth(asset):
 
 def video_name(asset):
     stamp = asset.stat()
-    return _video_name(asset, stamp.st_size, stamp.st_mtime_ns)
+    return _video_name(asset, stamp.st_size, stamp.st_mtime_ns, stamp.st_dev,
+                       stamp.st_ino, stamp.st_ctime_ns)
 
 
 @lru_cache(maxsize=32)
-def _video_name(asset, size, mtime):
+def _video_name(asset, size, mtime, device, inode, created):
+    # Only the two large local aquarium clips get persistent fingerprints.
+    # SD contents are never cached here. install() still checks the panel.
+    cache = None
+    if (asset.parent.name == "standby" and inode and
+            asset.name in ("ocean-flip.h264", "ocean-normal.h264")):
+        cache = asset.parent.parent / ".theme-cache" / (asset.name + ".sha256")
+        prefix = f"v1 {device} {inode} {created} {size} {mtime} "
+        try:
+            with cache.open("r", encoding="ascii") as source:
+                entry = source.read(257)
+            if entry.startswith(prefix) and re.fullmatch("[a-f0-9]{64}", entry[len(prefix):]):
+                return f"reader-{asset.stem}-{entry[len(prefix):][:14]}.h264"
+        except (OSError, UnicodeError):
+            pass
     with asset.open("rb") as file:
         digest = sha256()
         while chunk := file.read(CHUNK_SIZE):
             digest.update(chunk)
-    return f"reader-{asset.stem}-{digest.hexdigest()[:14]}.h264"
+    value = digest.hexdigest()
+    if cache is not None:
+        try:
+            cache.parent.mkdir(exist_ok=True)
+            cache.write_text(prefix + value, encoding="ascii")
+        except OSError:
+            pass  # Read-only installations can still use the in-memory cache.
+    return f"reader-{asset.stem}-{value[:14]}.h264"
 
 def ensure_video_folder():
     received = bytearray()
@@ -279,9 +301,10 @@ class PacedStream(VideoStream):
             except (OSError,ValueError):
                 self.file.close()
                 raise
-            finally:
-                if not self.file.closed:
-                    self.file.seek(0)
+            if self.cached is not None:
+                self.file.close()
+            else:
+                self.file.seek(0)
 
     def run(self):
         clock = time.perf_counter
@@ -289,9 +312,12 @@ class PacedStream(VideoStream):
         count = 0
         try:
             while not self.stop_event.is_set():
-                self.file.seek(0)
+                if self.cached is None:
+                    self.file.seek(0)
                 group = []
+                received = False
                 for unit in (self.cached or self.units(self.file)):
+                    received = True
                     if not unit.startswith(self.AUD):
                         raise ValueError("未找到视频分帧标记")
                     group.append(unit)
@@ -313,10 +339,12 @@ class PacedStream(VideoStream):
                     self.total += len(group)
                     count += len(group)
                     due = self.next_deadline(due, len(group), clock())
-                if not self.total:
+                if not received:
                     raise ValueError("空视频")
-        except (OSError, ValueError) as exc:
-            self.error = exc
+        except Exception as exc:
+            # A dead worker must be reported to pump(), not silently stall playback.
+            self.error = (exc.with_traceback(None) if isinstance(exc, (OSError, ValueError))
+                          else OSError(f"视频线程停止：{exc}"))
 
     def deliver(self, group, due):
         if self.stop_event.wait(max(0, due-time.perf_counter())):
@@ -348,6 +376,7 @@ class PacedStream(VideoStream):
         if self.worker:
             self.worker.join()
         self.cached=None
+        self.error=None
         super().close()
 
 
@@ -362,6 +391,7 @@ class Player:
         self.delta_config = None
         self.delta_failed = set()
         self.adaptive_sd = False
+        self.on_install = None
         self.overlay_capable = None
         self.retry()
 
@@ -379,7 +409,15 @@ class Player:
                 # cannot leave a stale filename in the session cache.
                 if not storage()[0]:
                     raise OSError("小屏没有可用的 SD 卡。")
-                name = install(asset)
+                if isinstance(asset,Path) and asset.name.startswith("import-"):
+                    # Private imports can only be written through the explicit export button.
+                    name = video_name(asset)
+                    if remote_size(owned_path(name)) != asset.stat().st_size:
+                        raise OSError("此方向尚未写入 SD 卡。")
+                else:
+                    name = install(asset)
+                if self.on_install is not None:
+                    self.on_install(name,asset.stat().st_size)
             play(name)
         except DeviceUnavailable:
             raise
@@ -509,13 +547,19 @@ class Player:
             self.suspend()
         if self.active == asset:
             try:
+                due = self.verify_due
                 self.verify()
-                return "SD 卡独立动画",5000
+                # A stable, overlay-free SD loop only needs a slow watchdog.
+                return "SD 卡独立动画", 10000 if self.verify_due != due else 5000
             except DeviceUnavailable:
                 raise
             except SdPlaybackStopped:
                 self.suspend()
+        if isinstance(asset,Path) and asset.name.startswith("import-") and self.stream_asset!=asset:
+            self.failures.pop(asset,None)
         if self.activate(asset):
+            # play() already confirmed playback. Avoid an immediate duplicate.
+            self.verify_due = time.monotonic() + 5
             return "SD 卡独立动画",5000
         if self.stream_asset!=asset or self.overlay_key is not None or self.delta:
             from turzx_usb import clear_overlay
@@ -523,7 +567,8 @@ class Player:
             clear_overlay()
             self.stream=PacedStream(asset,32)
             self.stream_asset=asset
-        return "无可用 SD 动画 · USB 硬解",self.stream.pump()
+        status = "本地动画 · USB 硬解" if isinstance(asset,Path) and asset.name.startswith("import-") else "无可用 SD 动画 · USB 硬解"
+        return status,self.stream.pump()
 
     def leave_playing(self, asset):
         asset=smooth(asset)

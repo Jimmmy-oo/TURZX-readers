@@ -5,15 +5,16 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from chapters import Chapter, SOURCE_HEADING
+from chapters import Chapter, ORDINAL, heading_number
 
 
 def key(path, signature, encoding):
-    return sha256(json.dumps([str(path), list(signature), encoding, 2]).encode()).hexdigest()
+    return sha256(json.dumps([str(path), list(signature), encoding, 3]).encode()).hexdigest()
 
 
-def chapter_index(folder, path, text, encoding, signature, stop, scan):
-    target = folder/(key(path,signature,encoding)+".json")
+def chapter_index(folder, path, text, encoding, signature, stop, scan, *, rule=None):
+    cache_id = encoding if rule is None else f"{encoding}:txt-v1:{rule}"
+    target = folder/(key(path,signature,cache_id)+".json")
     try:
         if target.stat().st_size < 8_000_000:
             entries = json.loads(target.read_text(encoding="utf8"))
@@ -158,11 +159,17 @@ def epub(folder, path, signature):
                 if not lines:
                     continue
                 count+=1
-                if not SOURCE_HEADING.match(lines[0]):
+                if heading_number(lines[0]) is None:
                     title=" ".join((parser.heading or toc.get(name,"")).split())[:90]
-                    if title and title==lines[0]:
-                        lines.pop(0)
-                    lines.insert(0,title if SOURCE_HEADING.match(title) else f"第{count}章 {title}".strip())
+                    # An ordinal in prose or a section title (第二节课) is not a chapter.
+                    # Keep real EPUB navigation titles such as 晨光 for unnumbered books.
+                    if heading_number(title) is not None:
+                        lines.insert(0,title)
+                    elif (title and not ORDINAL.match(title) and not ORDINAL.match(lines[0])
+                          and not any(heading_number(line) is not None for line in lines)):
+                        if title==lines[0]:
+                            lines.pop(0)
+                        lines.insert(0,f"第{count}章 {title}")
                 output.write(("\n".join(lines)+"\n\n").encode("utf8"))
             if not count:
                 raise ValueError("未找到可阅读的正文。暂不支持纯图片或加密 EPUB。")

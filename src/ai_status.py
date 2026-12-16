@@ -27,17 +27,18 @@ def rows(path, sql):
 
 def codex(cache):
     root = HOME/".codex"
-    paths = rows(root/"state_5.sqlite", "select rollout_path from threads where archived=0 and thread_source='user' order by updated_at desc limit 12")
+    # Windows can keep an old mtime while Codex appends to an open rollout.
+    # Use the thread index for recency and the lifecycle event for actual status.
+    paths = rows(root/"state_5.sqlite",
+                 "select rollout_path from threads where archived=0 and thread_source='user' "
+                 "and updated_at>=unixepoch()-3600 order by updated_at desc limit 12")
     active = {}
     for (name,) in paths:
         p = Path(name.removeprefix("\\\\?\\"))
         if not p.is_relative_to(root/"sessions") or p.suffix != ".jsonl":
             continue
         try:
-            info = p.stat()
-            if time.time()-info.st_mtime > 3600:
-                continue
-            size = info.st_size
+            size = p.stat().st_size
             old, state, stamp = cache.get(name,(0,"",0))
             if old != size:
                 if old>size:

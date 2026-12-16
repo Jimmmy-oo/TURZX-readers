@@ -1,3 +1,4 @@
+import gc
 from unittest.mock import Mock
 from types import SimpleNamespace
 import pytest
@@ -19,6 +20,8 @@ def app(tmp_path,monkeypatch):
     monkeypatch.setattr(reader,"BOOK_CACHE",tmp_path/"cache")
     monkeypatch.setattr(reader,"DesktopControls",Mock())
     monkeypatch.setattr(reader,"catalog",lambda path:{})
+    # Finalize the previous Tk interpreter on its owner thread before creating another.
+    gc.collect()
     root=reader.tk.Tk()
     root.withdraw()
     a=reader.Reader(root)

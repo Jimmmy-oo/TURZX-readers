@@ -3,6 +3,7 @@
 import ctypes as C
 from ctypes import wintypes as W
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 from pathlib import Path
 from time import monotonic
@@ -45,6 +46,11 @@ def function(library, name, *arguments):
     target.restype = C.c_int
     return target
 
+@lru_cache(maxsize=1)
+def _nvml():
+    return C.CDLL(str(SYSTEM32 / "nvml.dll"))
+
+
 class Sensors:
     def __init__(self, cpu):
         self.cpu = cpu
@@ -54,12 +60,12 @@ class Sensors:
         self.readings = Readings()
         self.gpu_details = (None, None, None)
         self.clock = self.watts = None
-        self.memory = function(C.WinDLL("kernel32"), "GlobalMemoryStatusEx", C.POINTER(MemoryStatus))
+        self.memory = function(C.windll.kernel32, "GlobalMemoryStatusEx", C.POINTER(MemoryStatus))
         self.gpu = None
         self.gpu_name = None
         self.shutdown = None
         try:
-            nvml = C.CDLL(str(SYSTEM32 / "nvml.dll"))
+            nvml = _nvml()
             start = function(nvml, "nvmlInit_v2")
             stop = function(nvml, "nvmlShutdown")
             handle = C.c_void_p()

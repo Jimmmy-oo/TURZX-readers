@@ -1,6 +1,8 @@
 """Windows tray icon and global hotkeys on a separate native window."""
 
 from collections import deque
+import threading
+from tkinter import TclError
 import ctypes as C
 from ctypes import wintypes as W
 from pathlib import Path
@@ -10,12 +12,15 @@ from jx13_input import Jx13Input, WM_INPUT, WM_INPUT_DEVICE_CHANGE
 from hotkeys import SWITCH
 from jx13_filter import LocalFilter
 
+WM_DROPFILES = 0x0233
 WM_HOTKEY = 0x0312
 VOLUME_ID = 0x1313
 CHAPTER_ID = 0x1314
 WM_TRAY = 0x8051
 WM_REOPEN = 0x8052
 WM_DEVICECHANGE = 0x0219
+WM_WTSSESSION_CHANGE = 0x02B1
+WTS_SESSION_LOCK, WTS_SESSION_UNLOCK = 7, 8
 
 
 def panel_change(address):
@@ -51,6 +56,33 @@ close_handle = bind(kernel, "CloseHandle", W.BOOL, W.HANDLE)
 message_time = bind(user, "GetMessageTime", W.DWORD)
 register_key = bind(user, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister_key = bind(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
+
+
+wts = C.WinDLL("wtsapi32",use_last_error=True)
+register_session = bind(wts,"WTSRegisterSessionNotification",W.BOOL,W.HWND,W.DWORD)
+unregister_session = bind(wts,"WTSUnRegisterSessionNotification",W.BOOL,W.HWND)
+
+
+class SessionInfo(C.Structure):
+    # WTSINFOEXW level 1 starts at an eight-byte-aligned union on Windows x64.
+    _fields_=[("level",W.DWORD),("_padding",W.DWORD),("session",W.DWORD),
+              ("state",C.c_int),("flags",W.LONG)]
+
+
+def query_lock():
+    data=C.c_void_p()
+    length=W.DWORD()
+    query=bind(wts,"WTSQuerySessionInformationW",W.BOOL,W.HANDLE,W.DWORD,C.c_int,
+               C.POINTER(C.c_void_p),C.POINTER(W.DWORD))
+    if not query(None,0xffffffff,25,C.byref(data),C.byref(length)):
+        return None
+    try:
+        if data and length.value>=C.sizeof(SessionInfo):
+            info=SessionInfo.from_address(data.value)
+            if info.level==1 and info.flags in (0,1):
+                return info.flags==0
+    finally:
+        bind(wts,"WTSFreeMemory",None,C.c_void_p)(data)
 
 
 class VolumeMatch:
@@ -107,9 +139,41 @@ class IconData(C.Structure):
     ]
 
 
+# Tk draws inside a native wrapper. Explorer targets that top-level HWND.
+SubclassProc = C.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM,
+                             C.c_size_t, C.c_size_t)
+common = C.WinDLL("comctl32", use_last_error=True)
+set_subclass = bind(common,"SetWindowSubclass",W.BOOL,W.HWND,SubclassProc,C.c_size_t,C.c_size_t)
+remove_subclass = bind(common,"RemoveWindowSubclass",W.BOOL,W.HWND,SubclassProc,C.c_size_t)
+next_proc = bind(common,"DefSubclassProc",LRESULT,W.HWND,W.UINT,W.WPARAM,W.LPARAM)
+ancestor = bind(user,"GetAncestor",W.HWND,W.HWND,W.UINT)
+accept_files = bind(shell,"DragAcceptFiles",None,W.HWND,W.BOOL)
+query_file = bind(shell,"DragQueryFileW",W.UINT,W.HANDLE,W.UINT,W.LPWSTR,W.UINT)
+finish_drop = bind(shell,"DragFinish",None,W.HANDLE)
+
+
+def dropped_files(handle):
+    paths=[]
+    try:
+        for index in range(query_file(handle,0xffffffff,None,0)):
+            size=query_file(handle,index,None,0)
+            if size:
+                buf=C.create_unicode_buffer(size+1)
+                if query_file(handle,index,buf,size+1)==size:
+                    paths.append(buf.value)
+        return paths
+    finally:
+        finish_drop(handle)
+
+
 class DesktopControls:
     def __init__(self, root, on_open, on_exit, on_key, *, enable_remote=True):
-        self.on_mode = self.on_resume = self.on_panel = None
+        self.on_mode = self.on_resume = self.on_panel = self.on_session = None
+        self.on_power = None
+        self.screen_off = False
+        self.session_locked=False
+        self.session_timer=None
+        self.registered_session=False
         self.root, self.on_open, self.on_exit, self.on_key = root, on_open, on_exit, on_key
         self.keys = {}
         self.on_chapter = None
@@ -121,7 +185,11 @@ class DesktopControls:
         self.volume_registered = False
         self.refresh_media = True
         self.pad = None
+        self.on_drop = self.drop_hwnd = None
+        self.drop_proc = SubclassProc(self.drop_message)
         self.events = deque()
+        self.wake = threading.Event()
+        self.timer = self.volume_job = None
         self.closed = False
         self.instance = bind(kernel, "GetModuleHandleW", W.HMODULE, W.LPCWSTR)(None)
         self.taskbar_created = bind(user, "RegisterWindowMessageW", W.UINT, W.LPCWSTR)(
@@ -141,6 +209,7 @@ class DesktopControls:
                                   None, None, self.instance, None)
         if not self.hwnd:
             raise C.WinError(C.get_last_error())
+        self.listen_session()
         # Only register for WinUSB device interfaces; ignore other peripherals.
         from uuid import UUID
         import struct
@@ -164,7 +233,95 @@ class DesktopControls:
         except OSError:
             pass
         self.sync_media()
-        self.timer = root.after(70, self.dispatch)
+        # WndProc can run inside Tcl. Signal a sleeping helper, which queues
+        # one call on the Tk thread instead of entering Tcl from WndProc.
+        threading.Thread(target=self.wait_input, name="InputWake", daemon=True).start()
+
+    def enable_drop(self):
+        hwnd=ancestor(self.root.winfo_id(),2)  # GA_ROOT
+        if self.closed or not hwnd or hwnd==self.drop_hwnd:
+            return
+        self.disable_drop()
+        if set_subclass(hwnd,self.drop_proc,1,0):
+            self.drop_hwnd=hwnd
+            accept_files(hwnd,True)
+
+    def disable_drop(self):
+        if self.drop_hwnd:
+            accept_files(self.drop_hwnd,False)
+            remove_subclass(self.drop_hwnd,self.drop_proc,1)
+            self.drop_hwnd=None
+
+    def drop_message(self,hwnd,msg,wparam,lparam,subclass_id,ref):
+        if msg==WM_DROPFILES:
+            paths=dropped_files(wparam)
+            if paths and not self.closed:
+                self.events.append((msg,paths,0))
+                self.wake.set()
+            return 0
+        if msg==0x0082:  # WM_NCDESTROY
+            self.disable_drop()
+        return next_proc(hwnd,msg,wparam,lparam)
+
+    def listen_session(self):
+        self.session_timer=None
+        if self.closed:
+            return
+        self.registered_session=bool(register_session(self.hwnd,0))
+        self.update_session(query_lock())
+        if not self.registered_session:
+            # TermService can start later than a tray application during logon.
+            self.session_timer=self.root.after(5000,self.listen_session)
+
+    def update_session(self,locked):
+        if locked is not None and locked!=self.session_locked:
+            self.session_locked=locked
+            if self.on_session:
+                self.on_session(locked)
+
+    def wait_input(self):
+        while self.wake.wait():
+            self.wake.clear()
+            if self.closed:
+                return
+            try:
+                self.root.after(0, self.dispatch)
+            except (RuntimeError, TclError):
+                if self.closed:
+                    return
+                self.wake.set()
+
+    def set_reading(self, enabled):
+        if self.local_filter is None:
+            return
+        self.local_filter.set_reading(enabled)
+        if self.timer is not None:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if enabled:
+            self.poll_filter()
+
+    def poll_filter(self):
+        self.timer = None
+        if self.closed or not self.local_filter.reading:
+            return
+        for action in self.local_filter.poll():
+            self.events.append((WM_INPUT, action, 0))
+            self.wake.set()
+        # The optional driver exposes a synchronous FIFO only. With no driver
+        # installed, Raw Input is event driven and we only retry opening it.
+        delay = 10 if self.local_filter.handle else 5000
+        self.timer = self.root.after(delay, self.poll_filter)
+
+    def flush_volume(self):
+        self.volume_job = None
+        if self.closed:
+            return
+        self.forward_volume(monotonic())
+        if self.volume.pending:
+            delay = max(1, 26 - int((monotonic()-self.volume.pending[0][1])*1000))
+            self.volume_job = self.root.after(delay, self.flush_volume)
+
 
     def sync_media(self):
         self.refresh_media = False
@@ -221,62 +378,72 @@ class DesktopControls:
 
     def window_proc(self, hwnd, msg, wparam, lparam):
         # Windows can dispatch this while Tcl is handling another native message.
-        # Save only the data here and let the next Tk timer handle it.
+        # Never call Tcl or render a frame from this callback.
         if self.jx13 is not None:
             if msg == WM_INPUT:
                 for action in self.jx13.actions(lparam):
                     if action == SWITCH and self.volume_registered:
                         self.volume.remote.append((message_time(), monotonic()))
                     self.events.append((WM_INPUT, action, 0))
+                    self.wake.set()
             elif msg == WM_INPUT_DEVICE_CHANGE:
                 self.jx13.forget(lparam)
                 self.refresh_media = True
+                self.wake.set()
+        if msg==WM_WTSSESSION_CHANGE and wparam in (WTS_SESSION_LOCK,WTS_SESSION_UNLOCK):
+            self.events.append((msg,wparam,0))
+            self.wake.set()
+            return 0
         if msg==WM_DEVICECHANGE and wparam in (0x8000,0x8004) and panel_change(lparam):
             self.events.append((msg,wparam,0))
+            self.wake.set()
             return 1
         if msg == 0x0218 and wparam in (6,7,18):  # WM_POWERBROADCAST resume
             self.events.append((msg,wparam,0))
+            self.wake.set()
             return 1
         if msg == WM_HOTKEY and wparam == VOLUME_ID:
             self.volume.pending.append((message_time(), monotonic()))
+            self.wake.set()
             return 0
         if msg in (WM_HOTKEY, WM_TRAY, WM_REOPEN) or msg == self.taskbar_created:
             self.events.append((msg, wparam, lparam))
+            self.wake.set()
             return 0
         return self.default_proc(hwnd, msg, wparam, lparam)
 
     def dispatch(self):
-        self.timer = None
-        try:
-            if self.refresh_media:
-                self.sync_media()
-            if self.volume.pending:
-                self.forward_volume(monotonic())
-            if self.local_filter is not None:
-                for action in self.local_filter.poll():
-                    self.events.append((WM_INPUT, action, 0))
-            while self.events and not self.closed:
-                msg, action, button = self.events.popleft()
-                if msg == 0x0218 and self.on_resume:
-                    self.on_resume()
-                elif msg==WM_DEVICECHANGE and self.on_panel:
-                    self.on_panel(action==0x8000)
-                elif msg == WM_HOTKEY and action == CHAPTER_ID:
-                    if self.chapter_registered and self.on_chapter:
-                        self.on_chapter()
-                elif msg == WM_HOTKEY:
-                    self.on_key(action)
-                elif msg == WM_INPUT:
-                    self.on_key(action, remote=True)
-                elif msg == WM_REOPEN or msg == WM_TRAY and button == 0x0202:
-                    self.on_open()
-                elif msg == WM_TRAY and button == 0x0205:
-                    self.menu()
-                elif msg == self.taskbar_created:
-                    self.restore_icon()
-        finally:
-            if not self.closed:
-                self.timer = self.root.after(70, self.dispatch)
+        if self.closed:
+            return
+        if self.refresh_media:
+            self.sync_media()
+        if self.volume.pending and self.volume_job is None:
+            self.flush_volume()
+        while self.events and not self.closed:
+            msg, action, button = self.events.popleft()
+            if msg==WM_DROPFILES:
+                if self.on_drop:
+                    self.on_drop(action)
+            elif msg==WM_WTSSESSION_CHANGE:
+                self.update_session(action==WTS_SESSION_LOCK)
+            elif msg == 0x0218 and self.on_resume:
+                self.update_session(query_lock())
+                self.on_resume()
+            elif msg==WM_DEVICECHANGE and self.on_panel:
+                self.on_panel(action==0x8000)
+            elif msg == WM_HOTKEY and action == CHAPTER_ID:
+                if self.chapter_registered and self.on_chapter:
+                    self.on_chapter()
+            elif msg == WM_HOTKEY:
+                self.on_key(action)
+            elif msg == WM_INPUT:
+                self.on_key(action, remote=True)
+            elif msg == WM_REOPEN or msg == WM_TRAY and button == 0x0202:
+                self.on_open()
+            elif msg == WM_TRAY and button == 0x0205:
+                self.menu()
+            elif msg == self.taskbar_created:
+                self.restore_icon()
 
     def toggle_pad(self):
         if self.pad:
@@ -305,6 +472,8 @@ class DesktopControls:
                      C.c_int, W.HWND, C.c_void_p)
         try:
             append(popup, 0, 1, "打开阅读器")
+            if self.on_power:
+                append(popup, 0, 5, "亮屏" if self.screen_off else "息屏")
             if self.on_chapter:
                 hint = "\tCtrl+G" if self.chapter_registered else ""
                 append(popup, 0, 4, "跳转章节" + hint)
@@ -327,6 +496,8 @@ class DesktopControls:
             self.on_open()
         elif selected == 2:
             self.on_exit()
+        elif selected == 5 and self.on_power:
+            self.on_power()
         elif selected == 4 and self.on_chapter:
             self.on_chapter()
         elif selected == 3 and self.remote_enabled:
@@ -336,10 +507,15 @@ class DesktopControls:
 
     def close(self):
         self.closed = True
-        if self.local_filter is not None:
-            self.local_filter.set_reading(False)
-        if self.timer is not None:
-            self.root.after_cancel(self.timer)
+        self.disable_drop()
+        if self.session_timer is not None:
+            self.root.after_cancel(self.session_timer)
+        if self.registered_session:
+            unregister_session(self.hwnd)
+        self.wake.set()
+        self.set_reading(False)
+        if self.volume_job is not None:
+            self.root.after_cancel(self.volume_job)
         self.set_chapter_key(False)
         self.clear_keys()
         if self.volume_registered:

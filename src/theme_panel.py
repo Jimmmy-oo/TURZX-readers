@@ -26,6 +26,18 @@ _video_lock = Lock()
 def animation(full=False):
     return Image.open(FULL_ASSET if full else ASSET)
 
+@lru_cache(maxsize=1)
+def preview_art(full):
+    # The panel plays H.264. Only the first frame is needed for the desktop.
+    with Image.open(FULL_ASSET if full else ASSET) as source:
+        return source.convert("RGB")
+
+
+def clear_background():
+    preview_art.cache_clear()
+    animation.cache_clear()
+
+
 @lru_cache(maxsize=12)
 def font(size, bold=False):
     from installation import system_font
@@ -43,7 +55,7 @@ def cpu_name():
 
 class CpuLoad:
     def __init__(self):
-        kernel = C.WinDLL("kernel32")
+        kernel = C.windll.kernel32
         self.times = kernel.GetSystemTimes
         self.times.argtypes = [C.POINTER(W.FILETIME)] * 3
         self.times.restype = W.BOOL
@@ -99,9 +111,14 @@ def draw_dial(image, left, width, metrics=None, frame=0, *, background=True, lyr
     metrics = metrics or Readings()
     if background:
         with _video_lock:
-            video = animation(width == 1920)
-            video.seek(frame % video.n_frames)
-            art = video.convert("RGB")
+            if frame == 0:
+                animation.cache_clear()
+                art = preview_art(width == 1920)
+            else:
+                preview_art.cache_clear()
+                video = animation(width == 1920)
+                video.seek(frame % video.n_frames)
+                art = video.convert("RGB")
         image.paste(art, (left + (width - art.width) // 2, 0))
     left += (width - 1280) // 2
     draw = ImageDraw.Draw(image)

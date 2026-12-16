@@ -32,7 +32,7 @@ def method(pointer, slot, *args, result=C.c_long):
     return C.WINFUNCTYPE(result, C.c_void_p, *args)(table[slot])
 
 def audio_volume():
-    ole = C.WinDLL("ole32")
+    ole = C.windll.ole32
     initialized = ole.CoInitializeEx(None, 2)
     if initialized < 0 and initialized != -2147417850:
         return None
@@ -78,10 +78,10 @@ def disk_percent(root):
 
 class FullMonitor:
     def __init__(self):
-        ip = C.WinDLL("iphlpapi")
+        ip = C.windll.iphlpapi
         self.best_interface = bind(ip, "GetBestInterface", W.DWORD, W.DWORD, C.POINTER(W.DWORD))
         self.interface = bind(ip, "GetIfEntry", W.DWORD, C.POINTER(InterfaceRow))
-        self.power = bind(C.WinDLL("powrprof"), "CallNtPowerInformation", C.c_long,
+        self.power = bind(C.windll.powrprof, "CallNtPowerInformation", C.c_long,
                           C.c_int, C.c_void_p, W.ULONG, C.c_void_p, W.ULONG)
         self.processors = (ProcessorPower * (os.cpu_count() or 1))()
         self.previous = None

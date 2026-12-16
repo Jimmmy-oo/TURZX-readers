@@ -197,3 +197,42 @@ def test_non_overlapping_lyric_lanes(monkeypatch):
                                      ("","",trans,"previous",step/10))
             assert all(0<=a<b<=480 for a,b in boxes)
             assert all(one[1]<two[0] for one,two in zip(boxes,boxes[1:]))
+
+
+def test_codex_live_file_with_stale_windows_timestamp(tmp_path,monkeypatch):
+    import os,sqlite3,time
+    from datetime import datetime,timezone
+    monkeypatch.setattr(ai_status,"HOME",tmp_path)
+    root=tmp_path/".codex"
+    folder=root/"sessions"
+    folder.mkdir(parents=True)
+    now=int(time.time())
+    def event(kind):
+        ts=datetime.now(timezone.utc).isoformat()
+        return ('{"timestamp":"'+ts+'","ordinal":7,"type":"event_msg","payload":{"type":"'+kind+'"}}\n').encode()
+    db=sqlite3.connect(root/"state_5.sqlite")
+    try:
+        db.execute("create table threads(rollout_path text, archived int, thread_source text, updated_at int)")
+        for name in ("fresh","open","archived","internal"):
+            path=folder/(name+".jsonl")
+            path.write_bytes(event("task_started"))
+            if name=="open":
+                with path.open("ab") as out:
+                    out.write(b"."*2500000+b"\n")
+                os.utime(path,(now-3900,now-3900))
+            db.execute("insert into threads values(?,?,?,?)",(str(path),int(name=="archived"),
+                       "guardian_review" if name=="internal" else "user",now))
+        db.commit()
+    finally:
+        db.close()
+    watch=ai_status.Watch()
+    watch.sources={"Codex":watch.sources["Codex"]}
+    watch.scan()
+    assert watch.compact()[0]=="Codex  执行中 ×2"
+    target=folder/"open.jsonl"
+    with target.open("ab") as out:
+        out.write(event("task_complete"))
+    os.utime(target,(now-3900,now-3900))
+    watch.scan()
+    assert watch.compact()[0]=="Codex  执行中 ×1"
+    assert {s for s,t in dict(watch.snapshot)["Codex"]}=={"task_started","task_complete"}

@@ -2,7 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 import os
-import re
+import chapters
 import tkinter as tk
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
@@ -30,11 +30,15 @@ def filtered(options,query):
     q=query.strip().casefold()
     if not q:
         return options
-    match=re.fullmatch(r"(?:第\s*)?(\d+)\s*章?",q)
-    if match:
-        head=re.compile(r"第\s*0*"+str(int(match[1]))+r"\s*章")
-        return sorted((s for s in options if q in s.casefold() or head.search(s)),
-                      key=lambda s:not head.search(s))
+    number=chapters.requested_number(q)
+    if number is not None:
+        exact,partial=[],[]
+        for name in options:
+            if chapters.heading_number(name,"auto")==number:
+                exact.append(name)
+            elif q in name.casefold():
+                partial.append(name)
+        return exact+partial
     return [s for s in options if q in s.casefold()]
 
 
@@ -113,6 +117,10 @@ class Painter:
         elif k=="sd":
             line((4,21),(4,8),(10,2),(19,2),(19,21),(4,21))
             for a in (10,13,16):line((a,6),(a,10))
+        elif k=="sun":
+            dot(12,12,5)
+            for dx,dy in ((0,10),(7,7),(10,0),(7,-7),(0,-10),(-7,-7),(-10,0),(-7,7)):
+                line((12+dx*.79,12+dy*.79),(12+dx,12+dy))
         elif k=="caption":
             rect(2,4,22,20,3);line((6,10),(17,10));line((6,14),(13,14))
         elif k=="data":
@@ -286,10 +294,9 @@ def shortcut_editor(app):
 class ChapterResults:
     """Shared matching and keyboard navigation for both chapter inputs."""
     def search(self):
-        from chapters import requested_number
         a=self.app
         query=self.query.get().strip()
-        n=requested_number(query)
+        n=chapters.requested_number(query)
         if n is not None:
             ch=a.chapter_by_number.get(n)
             self.matches=[ch.title] if ch else []
@@ -587,6 +594,7 @@ class Desktop:
         self.view=None
         self.state="pending"
         self.message=""
+        self.card_page=0
         self.selection=-1
         self.targets=[]
         self.job=None
@@ -598,7 +606,10 @@ class Desktop:
         self.cv.bind("<Configure>",lambda e:self.invalidate(95))
         self.cv.bind("<Map>",lambda e:self.invalidate())
         self.cv.bind("<Unmap>",lambda e:self.release())
+        self.drag_light = False
         self.cv.bind("<Button-1>",self.press)
+        self.cv.bind("<B1-Motion>",self.light_motion)
+        self.cv.bind("<ButtonRelease-1>",self.light_release)
         self.cv.bind("<Motion>",self.motion)
         self.cv.bind("<Leave>",lambda e:self.hover(-1))
         self.cv.bind("<MouseWheel>",self.wheel)
@@ -612,24 +623,28 @@ class Desktop:
         r.bind("<Control-comma>",lambda e:self.open_panel("settings"))
         for v in (a.full_theme,a.palette,a.flip,a.theme_flip,a.size,a.side,a.scroll_step,a.alerts,
                   a.reading_lyrics,a.reading_ai,a.fullscreen_lyrics,a.fullscreen_ai,
-                  a.encoder_choice,a.delta,a.text_encoding,a.chapter_note):
+                  a.encoder_choice,a.delta,a.text_encoding,a.chapter_note,a.progress_mode):
             v.trace_add("write",self.invalidate)
         a.note.trace_add("write",self.status)
         self.invalidate()
 
     def release(self):
+        import bookshelf
+        import theme_panel
+        theme_panel.preview_art.cache_clear()
+        bookshelf.thumbnail.cache_clear()
         self.chapter.hide()
         if self.job:
             self.root.after_cancel(self.job)
             self.job=None
         self.cv.delete("all")
-        self.board=self.picture=None
+        self.board=self.picture=self.p=None
         self.targets=[]
         self.app.thumb=self.app.image=None
         face.cache_clear()
 
     def invalidate(self,delay=0,*_):
-        if self.app.closing:return
+        if self.app.closing or self.root.state() in ("withdrawn","iconic"):return
         if self.job:self.root.after_cancel(self.job)
         self.job=self.root.after(delay if isinstance(delay,int) else 1,self.paint)
 
@@ -642,12 +657,58 @@ class Desktop:
 
     def press(self,e):
         self.cv.focus_set()
+        x,y=(e.x-self.ox)/self.scale,(e.y-self.oy)/self.scale
+        if not self.view and 609 <= x <= 735 and 696 <= y <= 728:
+            self.drag_light=True
+            self.light_motion(e)
+            return
         i=self.find(e)
         self.selection=-1
         self.hover(-1)
         if i>=0:self.targets[i][-1]()
 
+    def light_motion(self,e):
+        if self.drag_light and not self.view:
+            self.app.change_light(round(((e.x-self.ox)/self.scale-616)*100/112))
+            self.draw_light()
+
+    def light_release(self,e):
+        if self.drag_light:
+            self.light_motion(e)
+            self.drag_light=False
+
+    def edit_light(self):
+        from tkinter import simpledialog
+        mode="阅读亮度" if self.app.screen_mode=="reading" else "全屏、音乐和 AI 亮度"
+        val=simpledialog.askinteger(mode,"设置亮度百分比（1–100）",initialvalue=self.app.brightness(),
+                                    minvalue=1,maxvalue=100,parent=self.root)
+        if val is not None:
+            self.app.change_light(val)
+            self.draw_light()
+
+    def draw_light(self):
+        self.cv.delete("light")
+        if self.view or not self.board:return
+        v=self.app.brightness()
+        x=616+112*v/100
+        width=max(3,round(5*self.scale))
+        for end,shade in ((728,"#D7DFEA"),(x,BLUE)):
+            self.cv.create_line(*self.project(616,712),*self.project(end,712),
+                                fill=shade,width=width,capstyle="round",tags="light")
+        self.cv.create_oval(*self.project(x-7,705),*self.project(x+7,719),
+                            fill=WHITE,outline=BLUE,width=max(1,round(1.5*self.scale)),tags="light")
+        self.cv.create_text(*self.project(766,712),text=f"{v}%",fill=INK,
+                            font=(FAMILY,-round(14*self.scale)),tags="light")
+
     def wheel(self,e):
+        if self.view=="library":
+            self.card_step(1 if e.delta<0 else -1)
+            return "break"
+        if (not self.view and 582 <= (e.x-self.ox)/self.scale <= 793
+                and 694 <= (e.y-self.oy)/self.scale <= 730):
+            self.app.change_light(self.app.brightness()+(1 if e.delta>0 else -1))
+            self.draw_light()
+            return "break"
         if not self.view and not self.app.fullscreen and self.app.path and not self.chapter.opened:
             self.app.wheel(e)
 
@@ -680,15 +741,12 @@ class Desktop:
             return "break"
 
     def mode(self,m):
-        a=self.app
-        if self.root.grab_current() is not None:return
-        if m=="reading" and not a.path:
-            if self.root.state() in ("withdrawn","iconic"):a.show_window()
-            a.open_dialog()
-            return
-        a.select_screen_mode(m!="reading",music=m=="music",dashboard=m=="ai")
+        self.app.tray_mode(m)
 
     def changed(self,mode):
+        if self.view=="shelf":
+            import bookshelf
+            bookshelf.thumbnail.cache_clear()
         self.view=None
         self.selection=-1
         if self.canvas_mode!=mode or self.state=="offline":
@@ -701,7 +759,16 @@ class Desktop:
 
     def open_panel(self,key):
         self.selection=-1
+        if key=="shelf":
+            self.shelf_page=0
+            self.shelf_message=""
+        elif self.view=="shelf":
+            import bookshelf
+            bookshelf.thumbnail.cache_clear()
         self.view=key
+        if key=="library":
+            self.card_page=0
+            self.app.read_card_themes()
         self.invalidate()
 
     def back(self):
@@ -763,14 +830,24 @@ class Desktop:
 
 
 
+    def import_notice(self,text):
+        if getattr(self,"notice_job",None):
+            self.root.after_cancel(self.notice_job)
+        self.notice_job=self.root.after(4500,self.import_notice,"") if text else None
+        self.book_notice=text
+        self.invalidate()
+
     def toolbar(self):
         p,a=self.p,self.app
         p.logo(32,18)
         p.txt(85,38,"图显阅读器",19,INK,True)
-        for x,label,k,cmd in ((399,"主题库","layers",lambda:self.open_panel("library")),
+        if getattr(self,"book_notice",""):
+            p.txt(239,38,self.book_notice,13,"#167A55",True,"m",limit=104)
+        for x,label,k,cmd in ((312,"书架","book",lambda:self.open_panel("shelf")),
+                              (399,"主题库","layers",lambda:self.open_panel("library")),
                               (502,"快捷键","key",a.edit_hotkeys),
                               (604,"设置","settings",lambda:self.open_panel("settings"))):
-            current=(self.view=="settings" and k=="settings") or (self.view=="library" and k=="layers")
+            current=(self.view=="shelf" and k=="book") or (self.view=="settings" and k=="settings") or (self.view in ("library","movies") and k=="layers")
             p.icon(k,x,38,20,BLUE if current else "#414A59")
             p.txt(x+17,38,label,14,BLUE if current else "#323D4E")
             self.hit(x-16,20,86,36,cmd)
@@ -813,10 +890,14 @@ class Desktop:
             p.box(32,79,876,219,18,"#DCE0E8")
             p.box(32,76,876,219,18,"#151D2C")
             source=a.theme_source() if mode=="fullscreen" else None
-            label=("SD 卡独立播放" if source and source[0] in ("sd","loop") else
+            label=("独立动画" if source and source[0] in ("sd","loop") else
                    "打开一本 TXT 或 EPUB 开始阅读" if mode=="reading" and not a.path else
                    "等待小屏连接" if self.state=="offline" else "正在载入预览…")
+            if a.screen_off:
+                label="小屏已息屏" if a.parked else "正在等待小屏息屏"
             p.txt(470,186,label,16,"#CCD3E0",False,"m")
+            if not a.screen_off and not a.standby and mode=="fullscreen" and a.full_theme.get() in a.movies:
+                self.movie_poster(a.movies[a.full_theme.get()],76)
             p.txt(907,310,"1920 × 480",12.5,SUB,False,"r")
             self.modes()
             getattr(self,"page_"+mode)()
@@ -831,9 +912,13 @@ class Desktop:
                 p.txt(440,712,"Ctrl + G   跳转章节",13,SUB)
             else:
                 p.txt(118+n,712,"Ctrl + 1 – 4   直达各模式",13,SUB)
-            p.icon("rotate",826,712,16,BLUE)
-            p.txt(906,712,"重新连接",14,BLUE,False,"r")
-            self.hit(812,695,101,34,a.retry_sd)
+            p.icon("rotate",736,310,15,BLUE)
+            p.txt(804,310,"重新连接",12.5,BLUE,False,"r")
+            self.hit(723,297,88,26,a.retry_sd)
+            p.icon("sun",594,712,20,"#526178")
+            self.hit(740,696,52,32,self.edit_light)
+            self.button(805,712,103,"亮屏" if a.screen_off else "息屏",
+                        a.toggle_power,a.screen_off,"screen")
         self.cv.delete("all")
         self.board=p.photo(size)
         self.p=None
@@ -841,6 +926,7 @@ class Desktop:
         self.selection=-1
         self.cv.configure(cursor="")
         self.status()
+        self.draw_light()
         self.preview()
         self.chapter.position()
 
@@ -865,6 +951,8 @@ class Desktop:
         self.cv.create_oval(*self.project(205,34),*self.project(213,42),fill=color,outline="",tags="status")
         live(220,38,label,SUB)
         msg=a.note.get()
+        if self.view in ("library","movies"):
+            return
         if self.view:
             if self.state=="offline" or msg.startswith(("SD 卡","小屏","正在读取小屏","已识别","未找到","读取失败","已导出","请先")):
                 live(33,710,msg[:48],SUB)
@@ -880,7 +968,7 @@ class Desktop:
         if not self.board or self.view:return
         a=self.app
         self.cv.delete("preview")
-        if a.image is None:
+        if a.image is None or a.screen_off:
             self.picture=None
             return
         size=round(876*self.scale),round(219*self.scale)
@@ -950,11 +1038,16 @@ class Desktop:
         elif self.view:self.back()
         self.root.after_idle(self.chapter.focus)
 
+    def chapter_rules(self):
+        a=self.app
+        pick(self.root,"本书的章节识别规则",chapters.RULES.values(),chapters.RULES[a.chapter_mode],
+             lambda name:a.set_chapter_mode(next(k for k,v in chapters.RULES.items() if v==name)))
+
     def page_reading(self):
         PALETTES,FONT_SIZES,SCROLL_STEPS=self.book_options
         a,p=self.app,self.p
         p.card(32,392,876,73)
-        if not a.path:self.row(433,"book","未打开书籍","#FF922F","TXT / EPUB")
+        if not a.path:self.row(433,"book","未打开书籍","#FF922F","可直接拖入 TXT / EPUB")
         if a.path:
             p.tile(62,429,"book","#FF922F")
             p.txt(90,418,a.path.stem,15,INK,True,limit=252)
@@ -973,11 +1066,20 @@ class Desktop:
         p.txt(54,505,"字号",15,INK,True)
         def number(v,values,title,unit,cb):
             self.options(title,v,[(str(n),f"{n} {unit}") for n in values],cb)
-        self.choose(104,505,110,a.size.get()+" px",lambda:number(a.size,FONT_SIZES,"正文字号","px",a.settings_changed))
-        p.txt(272,505,"每次滚动",15,INK,True)
-        self.choose(355,505,98,a.scroll_step.get()+" 行",lambda:number(a.scroll_step,SCROLL_STEPS,"每次滚动","行",a.save_progress))
-        p.txt(557,505,"文字编码",15,INK,True)
-        self.choose(651,505,237,a.text_encoding.get(),lambda:self.options("文字编码",a.text_encoding,[(n,n) for n in ENC],a.encoding_changed))
+        self.choose(100,505,88,a.size.get()+" px",lambda:number(a.size,FONT_SIZES,"正文字号","px",a.settings_changed))
+        p.txt(211,505,"每次滚动",15,INK,True)
+        self.choose(285,505,81,a.scroll_step.get()+" 行",lambda:number(a.scroll_step,SCROLL_STEPS,"每次滚动","行",a.save_progress))
+        p.txt(391,505,"文字编码",15,INK,True)
+        self.choose(466,505,124,a.text_encoding.get(),lambda:self.options("文字编码",a.text_encoding,[(n,n) for n in ENC],a.encoding_changed))
+        p.txt(614,505,"章节识别",15,INK,True)
+        if a.path and a.path.suffix.lower()==".txt":
+            if a.chapter_mode=="auto":
+                label="自动识别中…" if a.chapter_loading else "自动 · "+chapters.LABELS[a.chapter_rule]
+            else:
+                label=chapters.RULES[a.chapter_mode]
+            self.choose(690,505,198,label,self.chapter_rules)
+        else:
+            p.txt(886,505,"EPUB 目录" if a.path else "打开 TXT 后可选",14,SUB,False,"r")
         self.row(556,"palette","阅读配色","#FE963B")
         colors=("白色","羊皮纸","护眼绿","黑色")
         self.segment(502,556,386,colors,a.palette.get(),lambda v:self.setvar(a.palette,v,a.settings_changed),
@@ -987,19 +1089,37 @@ class Desktop:
         p.txt(738,608,"翻转 180°",14)
         self.switch(844,608,a.flip,a.settings_changed)
         self.header(659,False)
+        self.button(252,608,196,"排版、净化与进度",lambda:self.open_panel("typography"))
 
     def page_music(self):
         p,a=self.p,self.app
-        p.card(32,393,876,177,3)
-        self.row(423,"music","洛雪音乐","#F24468","同步专辑封面、逐字歌词和播放进度")
-        p.txt(885,423,"本机 API   23330",14,SUB,False,"r")
-        self.row(482,"disc","唱片编码","#745AE5")
-        self.choose(599,482,289,dict(VIDEO)[a.backend],lambda:self.options("唱片编码",a.encoder_choice,VIDEO,a.change_encoder))
-        self.row(541,"rotate","翻转 180°","#FF9641","与全屏和 AI 模式共用")
-        self.switch(844,541,a.theme_flip,a.apply_theme_flip)
-        p.card(32,586,876,72)
-        self.row(622,"sd","保存唱片到 SD 卡","#3A90EF","保存后独立播放循环动画，不含实时歌词")
-        self.button(737,622,150,"保存并播放",a.save_turn)
+        lyrics=a.full_player.lyrics
+        track=lyrics.selected()
+        source=track.source if track else "通用"
+        delay=lyrics.offset(source)
+        p.card(32,393,876,165,3)
+        text="洛雪本机 API、酷我、网易云和 Windows 音乐会话"
+        if track:
+            timing=("手动对时" if track.manual else "进度估算") if track.estimated else "播放器进度"
+            text=timing+("   ·   已载入同步歌词" if track.lines else "   ·   暂无时间轴歌词")
+        self.row(421,"music",("已识别   "+source) if track else "自动识别播放器","#F24468",text)
+        if track and track.estimated:
+            self.button(617,421,103,"手动对时",a.align_clock)
+        self.button(731,421,156,"选择 LRC 目录",a.lyric_directory)
+        self.row(476,"settings","歌词校准","#407AFF",source+"   ·   只调整歌词，按播放器记忆")
+        for x,label,step in ((408,"提前 0.5", -500),(497,"提前 0.1",-100),
+                             (684,"延后 0.1",100),(773,"延后 0.5",500),(860,"归零",0)):
+            self.button(x-39,476,78 if step else 65,label,lambda d=step:a.adjust_lyrics(source,d))
+        p.txt(591,476,(f"{delay/1000:+.1f} s" if delay else "0.0 s"),15,BLUE,True,"m")
+        self.row(531,"layers","网易云自动补词","#E95B57","本地歌词优先，缺失时仅用歌曲 ID 向网易云请求")
+        self.button(763,531,124,"已开启" if lyrics.cloud_enabled else "已关闭",a.toggle_cloud_lyrics,lyrics.cloud_enabled)
+        p.card(32,570,876,108,2)
+        self.row(597,"disc","唱片编码","#745AE5")
+        self.choose(202,597,300,dict(VIDEO)[a.backend],lambda:self.options("唱片编码",a.encoder_choice,VIDEO,a.change_encoder))
+        p.txt(816,597,"翻转 180°",15,INK,False,"r")
+        self.switch(844,597,a.theme_flip,a.apply_theme_flip)
+        self.row(651,"sd","保存唱片到 SD 卡","#3A90EF","保存后独立播放循环动画，不含实时歌词")
+        self.button(737,651,150,"保存并播放",a.save_turn)
 
     def page_ai(self):
         p,a=self.p,self.app
@@ -1016,27 +1136,338 @@ class Desktop:
             p.txt(x,622,title,14)
             self.switch(x+53,622,var,lambda f=full:a.change_header(f,True))
 
+    def open_shelf_book(self,path):
+        from tkinter import messagebox
+        a=self.app
+        old=a.text_encoding.get()
+        record=a.state.get(str(path),{})
+        codec=record.get("encoding") if isinstance(record,dict) else None
+        a.text_encoding.set({"gb18030":"GB18030","utf-16":"UTF-16","utf-8-sig":"UTF-8"}.get(codec,"自动编码"))
+        try:
+            a.open_book(path)
+            a.save_progress()
+        except (OSError,ValueError) as exc:
+            a.text_encoding.set(old)
+            messagebox.showwarning("打开书籍失败",str(exc),parent=self.root)
+
+    def manage_book(self,path,relocate=False):
+        from tkinter import filedialog,messagebox
+        a=self.app
+        page=getattr(self,"shelf_page",0)
+        try:
+            if relocate:
+                suffix=path.suffix.lower()
+                new=filedialog.askopenfilename(parent=self.root,title="重新定位 · "+path.name,
+                        filetypes=[(suffix[1:].upper()+" 书籍","*"+suffix)])
+                if not new or not a.relocate_book(path,Path(new)):
+                    return
+                self.shelf_message="已重新定位，阅读记录已转移。"
+            else:
+                hint="正在阅读这本书，移除后将返回全屏模式。\n" if path==a.path and not a.fullscreen else ""
+                if not messagebox.askyesno("从书架移除",
+                        f"移除《{path.stem}》？\n{path}\n\n{hint}"
+                        "将清除这本书的进度、翻页历史和章节设置。原文件和书库副本均保留。",
+                        default="no",parent=self.root,icon="warning") or a.closing:
+                    return
+                a.remove_book(path)
+                self.shelf_message="已从书架移除，原文件已保留。"
+        except (OSError,ValueError,OverflowError) as error:
+            messagebox.showwarning("重新定位失败" if relocate else "移除失败",str(error),parent=self.root)
+            self.invalidate()
+            return
+        self.view="shelf"
+        self.shelf_page=page
+        self.selection=-1
+        self.invalidate()
+
+    def shelf(self):
+        import bookshelf
+        from hashlib import sha256
+        a,p=self.app,self.p
+        paths=bookshelf.shelves(a.state)
+        page=min(getattr(self,"shelf_page",0),max(0,(len(paths)-1)//6))
+        def turn(d):
+            self.shelf_page=page+d
+            self.invalidate()
+        p.txt(32,110,"本地书架",26,INK,True)
+        self.shelf_page=page
+        p.txt(33,150,f"{len(paths)} 本   ·   按最近阅读排序",14,SUB)
+        p.txt(906,150,getattr(self,"shelf_message","") or "拖入 TXT / EPUB 保存到书架，点击书籍开始阅读",13,"#167A55",False,"r",limit=575)
+        self.button(783,111,125,"返回预览",self.back)
+        if not paths:
+            p.card(32,182,876,423)
+            p.icon("book",470,322,54,BLUE)
+            p.txt(470,387,"拖入书籍可保存副本，原文件可自由移动",16,SUB,False,"m")
+            self.button(398,448,144,"打开书籍",a.open_dialog,True,"open")
+            return
+        for i,item in enumerate(paths[page*6:page*6+6]):
+            path=Path(item)
+            x,y=32+(i%2)*446,178+(i//2)*151
+            p.card(x,y,430,135)
+            try:
+                meta=path.stat() if path.is_file() else None
+            except (ValueError,OSError):
+                meta=None
+            pct=bookshelf.progress(a.state,path,meta)
+            cover=bookshelf.thumbnail(path,meta.st_mtime_ns) if meta else None
+            name=path.stem
+            if cover:
+                mask=Image.new("L",cover.size)
+                ImageDraw.Draw(mask).rounded_rectangle((0,0,143,195),radius=10,fill=255)
+                p.im.paste(cover,(2*x+38,2*y+36),mask)
+            else:
+                shade=("#265266","#715039","#42548E","#396656","#7B455B")[sha256(name.encode()).digest()[0]%5]
+                p.box(x+19,y+18,72,98,6,shade)
+                p.box(x+24,y+18,1,98,0,"#B6C5D4")
+                p.txt(x+32,y+39,name[:4],12.5,WHITE,True,limit=55)
+                p.txt(x+32,y+58,name[4:8],12.5,WHITE,True,limit=55)
+                p.txt(x+32,y+101,path.suffix[1:].upper(),10,WHITE)
+            p.txt(x+110,y+30,name,16,INK,True,limit=238)
+            p.txt(x+391,y+30,"移除",13,"#BA4141",False,"m")
+            self.hit(x+363,y+14,55,32,lambda v=path:self.manage_book(v))
+            location="本地书库  ·  "+path.suffix[1:].upper() if path.parent.parent.name=="Library" else str(path.parent)
+            p.txt(x+110,y+55,location,12,SUB,limit=296)
+            state="文件已移动或删除" if not meta else "上次阅读" if path==a.path else "继续阅读" if pct is not None else "开始阅读"
+            p.txt(x+110,y+86,state,13,BLUE if meta else "#BF613B",True)
+            if not meta:
+                p.txt(x+408,y+85,"重新定位",14,BLUE,True,"r")
+                self.hit(x+328,y+69,88,31,lambda v=path:self.manage_book(v,True))
+            elif pct is not None:
+                p.txt(x+408,y+86,"已读完" if pct>=1 else f"{min(99.9,pct*100):.1f}%",13,SUB,False,"r")
+            p.box(x+110,y+103,298,4,2,"#E9EEF5")
+            if pct:
+                p.box(x+110,y+103,max(4,round(298*pct)),4,2,BLUE)
+            if meta:
+                self.hit(x,y,430,135,lambda v=path:self.open_shelf_book(v))
+        if page:
+            self.button(32,657,102,"上一页",lambda:turn(-1))
+        if (page+1)*6<len(paths):
+            self.button(806,657,102,"下一页",lambda:turn(1))
+        p.txt(470,657,f"{page+1}  /  {(len(paths)+5)//6}",14,SUB,False,"m")
+
+    def typography(self):
+        import reading_tools as rt
+        a,p=self.app,self.p
+        style=a.style
+        p.txt(32,111,"阅读排版",26,INK,True)
+        p.txt(167,113,"修改后立即应用到小屏",14,SUB)
+        self.button(783,111,125,"返回预览",self.back)
+        def choose(key,options,label,unit=""):
+            names={str(v)+unit:v for v in options}
+            pick(self.root,label,names,str(getattr(style,key))+unit,lambda n:a.change_layout(**{key:names[n]}))
+        def flag(x,y,key):
+            var=tk.BooleanVar(value=getattr(style,key))
+            self.switch(x,y,var,lambda:a.change_layout(**{key:var.get()}))
+        p.card(32,156,876,136)
+        p.txt(54,199,"排版预览",16,INK,True)
+        p.txt(54,228,f"{a.layout_size} px   ·   {a.palette.get()}",14,SUB)
+        p.txt(54,253,"示例文字",13,SUB)
+        sample=a.type_sample().resize((1280,232),Image.Resampling.LANCZOS)
+        mask=Image.new("L",sample.size)
+        ImageDraw.Draw(mask).rounded_rectangle((0,0,1279,231),radius=20,fill=255)
+        p.im.paste(sample,(512,332),mask)
+        self.title(313,"文字")
+        p.txt(486,313,"内容与进度",16,INK,True)
+        p.card(32,338,423,287,4)
+        p.card(485,338,423,287,3)
+        for i,(key,label,opts,unit) in enumerate((("family","字体",tuple(rt.FAMILIES),""),
+                  ("bold","加粗",(),""),("spacing","字间距",rt.GAPS," px"),("height","行距",rt.HEIGHTS,"%"))):
+            y=374+i*72
+            p.txt(54,y,label,15,INK,True)
+            if opts:
+                self.choose(249,y,186,str(getattr(style,key))+unit,
+                            lambda k=key,o=opts,l=label,u=unit:choose(k,o,l,u))
+            else:
+                flag(389,y,key)
+        for i,(key,title,sub) in enumerate((("smart","智能排版","段首缩进两字，去除多余空行"),
+                    ("clean","小说净化","过滤网址、常见广告及同号重复正文"))):
+            y=386+95*i
+            p.txt(506,y-11,title,15,INK,True)
+            p.txt(506,y+14,sub,13,SUB,limit=309)
+            flag(843,y,key)
+        mode=a.progress_mode.get()
+        hint={"整书":"从书首到书末","章节":"每章重新计进度","隐藏":"不显示进度线"}[mode]
+        if mode=="章节" and a.path and not a.chapter_loading and not a.bounds:
+            hint="未识别到章节"
+        p.txt(506,565,"阅读进度线",15,INK,True)
+        p.txt(506,590,hint,13,SUB,limit=140)
+        self.segment(652,576,235,("整书","章节","隐藏"),mode,
+                     lambda v:self.setvar(a.progress_mode,v,a.progress_changed))
+        p.txt(34,657,"排版和净化只影响阅读显示，原书文件保持不变。",13,SUB)
+        if style.clean and a.chapter_loading:
+            p.txt(886,657,"正在比对章节…",13,BLUE,False,"r")
+        elif style.clean and a.skips:
+            p.txt(886,657,f"已隐藏 {len(a.skips)} 个重复章节",13,BLUE,False,"r")
+
+    def card_step(self,direction):
+        card=self.app.card_inventory
+        if card and self.app.card_job is None:
+            self.card_page=max(0,min(self.card_page+direction,(len(card.files)-1)//5))
+            self.selection=-1
+            self.invalidate()
+
+    def library_panel(self):
+        from sd_library import FIRMWARE,describe,units
+        a,p=self.app,self.p
+        p.card(32,150,876,72)
+        self.row(186,"layers","全屏主题","#478FFF",f"本地主题 {len(a.local_themes)} 个")
+        self.choose(245,186,297,a.full_theme.get(),self.themes)
+        self.button(556,186,105,"刷新主题",a.reload_themes)
+        self.button(672,186,99,"使用魅蓝",self.builtin)
+        self.button(782,186,107,"播放纯动画",a.show_sd_loop)
+
+        card=a.card_inventory
+        busy=a.card_job is not None
+        p.card(32,238,876,101)
+        p.tile(64,267,"sd","#7569DB")
+        p.txt(91,267,"SD 卡存储",16,INK,True)
+        if busy:
+            p.txt(829,268,"正在处理…",14,SUB,False,"m")
+        else:
+            self.button(765,268,123,"刷新 SD 卡",a.read_card_themes,False,"rotate")
+        if card:
+            total,used,free=card.storage
+            p.txt(211,268,"总容量  "+units(total),14,SUB)
+            p.txt(727,268,f"已用 {used/total:.2%}",14,BLUE,True,"r")
+            p.box(52,296,836,7,3.5,"#E6ECF4")
+            if used:
+                width=max(3,836*used/total)
+                p.box(52,296,width,7,min(3.5,width/2),BLUE)
+            p.txt(52,321,"已用  "+units(used),13,INK)
+            p.txt(888,321,"可用  "+units(free),13,INK,False,"r")
+        else:
+            p.txt(52,309,"正在核对小屏目录与本地记录…" if busy else "未取得容量信息，请检查 USB 连接和 SD 卡。",14,SUB)
+        files=card.files if card else ()
+        self.card_page=max(0,min(self.card_page,(len(files)-1)//5))
+        pages=max(1,(len(files)+4)//5)
+        self.title(367,"卡内视频")
+        p.txt(124,367,f"已核实 {len(files)} 个" if card else "等待读取",13,SUB)
+        if pages>1:
+            p.txt(804,367,f"{self.card_page+1} / {pages}",14,INK,False,"m")
+            for x,label,d in ((727,"上一页",-1),(880,"下一页",1)):
+                ok=not busy and 0<=self.card_page+d<pages
+                p.txt(x,367,label,14,BLUE if ok else LIGHT,False,"m")
+                if ok:self.hit(x-28,351,56,32,lambda d=d:self.card_step(d))
+        p.card(32,390,876,283)
+        p.box(44,397,852,31,8,"#F3F5F9")
+        for x,label in ((53,"视频文件"),(484,"来源 / 类型"),(647,"大小"),(780,"操作")):
+            p.txt(x,413,label,13,SUB,True)
+        if not files:
+            p.txt(470,540,"没有找到视频" if card else ("正在读取…" if busy else "暂无可用列表"),16,SUB,False,"m")
+        start=self.card_page*5
+        for i,v in enumerate(files[start:start+5]):
+            y=452+48*i
+            if i:p.rule(52,y-24,888)
+            if v.title:
+                p.txt(53,y-9,v.title,14,INK,True,limit=416)
+                p.txt(53,y+10,v.name,11.5,SUB,limit=416)
+            else:
+                p.txt(53,y,v.name,13.5,INK,limit=416)
+            kind=describe(v.name)
+            if not v.complete:kind="长度异常"
+            p.txt(484,y,kind,13,"#A0580B" if not v.complete else "#6954B9" if "唱片" in kind else SUB)
+            p.txt(647,y,units(v.size),13,SUB)
+            if busy:continue
+            if v.name==card.active:
+                p.txt(818,y,"正在播放",14,"#138A54",True,"m")
+                continue
+            if v.complete:
+                p.txt(780,y,"播放",14,BLUE,False,"m")
+                self.hit(754,y-17,52,34,lambda v=v:a.play_card_video(v))
+            if card.firmware==FIRMWARE and v.removable:
+                p.txt(860,y,"删除",14,"#C63935",False,"m")
+                self.hit(834,y-17,52,34,lambda v=v:a.delete_card_video(v))
+            else:
+                p.txt(860,y,"只读",13,LIGHT,False,"m")
+        hint="部分固件可能漏列文件，已按已知文件名补查。仅可删除已核实的单个视频。"
+        if card and card.firmware!=FIRMWARE:
+            hint="当前固件尚未验证删除指令，仅支持查看与播放。"
+        p.txt(34,705,a.card_message or hint,13,SUB if card or busy else "#BB5410",limit=870)
+
+    def movie_poster(self,movie,y):
+        try:
+            with Image.open(movie.poster) as frame:
+                if frame.size!=(876,219):
+                    return False
+                poster=frame.convert("RGB").resize((1752,438),Image.Resampling.LANCZOS)
+            mask=Image.new("L",poster.size)
+            ImageDraw.Draw(mask).rounded_rectangle((0,0,1751,437),30,fill=255)
+            self.p.im.paste(poster,(64,y*2),mask)
+            return True
+        except (OSError,ValueError):
+            return False
+
+    def movie_panel(self):
+        from sd_library import units
+        a,p=self.app,self.p
+        movie=a.movies.get(a.movie_choice)
+        importing=a.import_job is not None
+        p.txt(32,111,"我的动画",27,INK,True)
+        self.button(623,111,134,"取消导入" if importing else "导入文件",
+                    a.import_stop.set if importing else (None if a.copying else a.import_media),not importing,None if importing else "plus")
+        self.button(769,111,139,"返回主题库",lambda:self.open_panel("library"))
+        if movie:
+            if not self.movie_poster(movie,148):
+                p.box(32,148,876,219,16,SIDE)
+                p.txt(470,258,"暂无预览",16,SUB,False,"m")
+        else:
+            p.box(32,148,876,219,16,"#EAF1FC")
+            p.box(440,185,60,60,17,WHITE)
+            p.icon("plus",470,215,30,BLUE)
+            p.txt(470,275,"选择本地视频或图片" if not importing else "正在生成动画",19,INK,True,"m")
+            p.txt(470,310,"MP4、MOV、MKV、GIF、AVI、WebM 及 JPG、PNG、WebP 图片",14,SUB,False,"m")
+            if not importing:self.hit(32,148,876,219,a.import_media)
+        p.card(32,386,876,184,3)
+        self.row(417,"layers","本地动画","#478FFF",f"共 {len(a.movies)} 个，自动居中裁切至 1920 × 480")
+        def change(label):
+            a.movie_choice=label
+            a.import_message=""
+            self.invalidate()
+        if movie:
+            self.choose(443,417,445,movie.label,lambda:pick(self.root,"选择已导入动画",a.movies,movie.label,change,True))
+        else:
+            p.txt(886,417,"导入后可在这里切换",14,SUB,False,"r")
+        self.row(478,"rotate","翻转 180°","#F59039","与全屏和待机共用方向，预览始终正向")
+        def change_direction():
+            a.save_progress()
+            if a.fullscreen and a.autosend:
+                a.compose()
+            self.invalidate()
+        self.switch(844,478,a.theme_flip,change_direction,not a.copying)
+        details="视频按 32 帧/秒转换，图片生成静态循环"
+        if movie:
+            try:
+                details=("静态图片" if movie.still else f"{movie.frames/32:.2f} 秒")+f"  ·  32 FPS  ·  {units(movie.asset(a.theme_flip.get()).stat().st_size)}"
+            except OSError:
+                details="找不到本地文件"
+        self.row(539,"disc","循环播放","#7659D6",details)
+        if movie and a.lock_scene.get()==movie.label and not a.lock_off:
+            p.txt(886,539,"已用于锁屏待机",14,"#18845D",True,"r")
+        p.txt(34,595,"原文件保持不变。写入 SD 卡仅保存当前方向，彻底退出后续播需在设置中开启。",13,SUB)
+        if movie and not importing and not a.copying:
+            self.button(32,642,276,"全屏播放",a.use_movie,True,"screen")
+            self.button(332,642,276,"设为锁屏待机",lambda:a.use_movie(True),False,"disc")
+            if a.card_job is None:
+                self.button(632,642,276,"写入 SD 卡并播放",a.write_movie,False,"sd")
+            else:
+                p.txt(770,642,"SD 卡忙碌中…",14,SUB,False,"m")
+        p.txt(34,697,a.import_message or "两种方向各保留一份，单个文件小于 24 MB。",14,BLUE if importing or a.copying else SUB,limit=866)
+
     def management(self):
+        if self.view=="movies":
+            return self.movie_panel()
+        if self.view=="shelf":
+            return self.shelf()
+        if self.view=="typography":
+            return self.typography()
         a,p=self.app,self.p
         library=self.view=="library"
         p.txt(32,111,"主题与 SD 卡" if library else "偏好设置",27,INK,True)
         self.button(783,111,125,"返回预览",self.back)
         if library:
-            self.title(167,"全屏主题")
-            p.card(32,192,876,216,3)
-            self.row(228,"layers","选择主题","#478FFF",f"本地主题 {len(a.local_themes)} 个")
-            self.choose(530,228,358,a.full_theme.get(),self.themes)
-            self.row(300,"rotate","本地主题","#F29438","识别软件目录中的 .turtheme 文件")
-            self.button(755,300,134,"刷新主题",a.reload_themes)
-            self.row(372,"screen","内置监控主题","#5265DA","实时监控、歌词与 AI 状态")
-            self.button(755,372,134,"使用魅蓝",self.builtin,True)
-            self.title(450,"SD 卡")
-            p.card(32,475,876,147,2)
-            self.row(512,"sd","卡内视频","#7A66D8",
-                     f"已识别 {len(a.card_themes)} 个，可在主题列表中选择" if a.card_themes else "读取后可在主题列表中选择")
-            self.button(755,512,134,"读取 SD 卡",a.read_card_themes)
-            self.row(585,"disc","纯动画播放","#3489F9","优先读取卡内动画，独立播放时不叠加监控")
-            self.button(755,585,134,"播放纯动画",a.show_sd_loop)
+            label="导入中…" if a.import_job is not None else "我的动画" if a.movies else "导入动画"
+            self.button(636,111,134,label,lambda:self.open_panel("movies"),True,"plus")
+            self.library_panel()
         else:
             self.title(167,"小屏与传输")
             p.card(32,192,876,216,3)
@@ -1048,11 +1479,25 @@ class Desktop:
                 self.button(751,372,137,"打开或关闭",a.desktop.toggle_pad)
             else:
                 self.row(372,"key","JX-13 蓝牙遥控器","#858E9C","未启用。如需使用，请重新运行安装程序并勾选 JX-13")
-            self.title(450,"桌面与后台")
-            p.card(32,475,876,144,2)
-            self.row(511,"alert","托盘任务提醒","#42B775","接收 Codex 和 agy 的本机状态变化")
-            self.switch(844,511,a.alerts,a.toggle_alerts)
-            self.row(583,"layers","后台运行","#767C8C","关闭窗口会保留小屏当前模式和全局快捷键")
-            self.button(751,583,137,"隐藏到托盘",a.minimize_to_background)
-            p.txt(854,672,"退出阅读器",15,"#D63D38",False,"m")
-            self.hit(797,652,111,40,a.close)
+            self.title(435,"桌面与后台")
+            p.card(32,455,876,204,4)
+            self.row(481,"screen","电脑锁屏时","#376ED4","解锁后恢复原模式及亮度")
+            self.segment(571,481,317,("播放待机动画","直接息屏"),
+                         "直接息屏" if a.lock_off else "播放待机动画" if a.lock_animation.get() else None,
+                         a.set_lock_policy)
+            self.row(532,"layers","彻底退出时","#767C8C","点 × 仅隐藏到托盘，保留当前模式")
+            self.segment(571,532,317,("SD 卡循环待机动画","直接息屏"),
+                         "直接息屏" if a.exit_off else "SD 卡循环待机动画",a.set_exit_policy)
+            self.row(583,"disc","待机动画","#795ADC","锁屏和退出共用，导入动画需先写卡才能退出续播")
+            if a.movies:
+                self.choose(547,583,341,a.lock_scene.get(),
+                            lambda:pick(self.root,"选择待机动画",("海洋馆","魅蓝",*a.movies),a.lock_scene.get(),
+                                        lambda v:self.setvar(a.lock_scene,v,a.toggle_standby),True))
+            else:
+                self.segment(637,583,251,("海洋馆","魅蓝"),a.lock_scene.get(),
+                             lambda v:self.setvar(a.lock_scene,v,a.toggle_standby))
+            self.row(634,"alert","托盘任务提醒","#42B775","接收 Codex 和 agy 的本机状态变化")
+            self.switch(844,634,a.alerts,a.toggle_alerts)
+            self.button(633,691,132,"隐藏到托盘",a.minimize_to_background)
+            p.txt(847,691,"退出阅读器",15,"#D63D38",False,"m")
+            self.hit(787,671,120,40,a.close)

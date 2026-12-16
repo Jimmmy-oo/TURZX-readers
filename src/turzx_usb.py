@@ -35,8 +35,13 @@ def cngcheck(status, action):
     if status:
         raise OSError(f"{action} (NTSTATUS 0x{status:08X})")
 
+@lru_cache(maxsize=1)
+def _usb_libraries():
+    return C.WinDLL("kernel32", use_last_error=True), C.WinDLL("winusb", use_last_error=True)
+
+
 def interface_paths():
-    cfg = C.WinDLL("cfgmgr32")
+    cfg = C.windll.cfgmgr32
     guid = C.create_string_buffer(uuid.UUID("dee824ef-729b-4a0e-9c14-b7117d33a817").bytes_le)
     size = bind(cfg, "CM_Get_Device_Interface_List_SizeW", DWORD, C.POINTER(DWORD), PTR, W.LPCWSTR, DWORD)
     get = bind(cfg, "CM_Get_Device_Interface_ListW", DWORD, PTR, W.LPCWSTR, W.LPWSTR, DWORD, DWORD)
@@ -103,6 +108,15 @@ class PipeInfo(C.Structure):
     _fields_ = [("kind", C.c_int), ("address", BYTE),
                 ("maximum_packet_size", C.c_ushort), ("interval", BYTE)]
 
+def set_brightness(value):
+    """Volatile 0088 backlight. 0 is dark but still accepts USB commands."""
+    if type(value) is not int or not 0 <= value <= 100:
+        raise ValueError("亮度须为 0 到 100 的整数")
+    reply = _transfer(14, arguments=bytes([value]))
+    if reply[:2] != b"\x0e\xc8":
+        raise OSError("小屏没有确认亮度设置。")
+
+
 def display_image(png):
     if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 24:
         raise ValueError("读取到的页面不是 PNG。")
@@ -152,8 +166,7 @@ class UsbSession:
             if not paths:
                 raise DeviceUnavailable("找不到图灵屏。请连接 USB，并将小屏切回 USB 副屏模式。")
             raise DeviceUnavailable("检测到多块同型号屏幕，请先保留要阅读的那块。")
-        kernel = C.WinDLL("kernel32", use_last_error=True)
-        usb = C.WinDLL("winusb", use_last_error=True)
+        kernel, usb = _usb_libraries()
         create = bind(kernel, "CreateFileW", PTR, W.LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, PTR)
         self.close_file = bind(kernel, "CloseHandle", W.BOOL, PTR)
         self.free = bind(usb, "WinUsb_Free", W.BOOL, PTR)

@@ -1,13 +1,12 @@
 """A low-memory TXT reader for the TURZX 8.8-inch USB screen."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 import codecs
 import io
 import zlib
 import struct
 import json
-import os
 import queue
 import sys
 import threading
@@ -16,22 +15,26 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 from music_panel import render_music, release_music, banner
 import book_cache
+import bookshelf
+import reading_tools as rt
 from ai_status import Watch
 import chapters
 import live_video
 import hotkeys
 import sd_theme
+import sd_library
+import media_import
 import theme_panel
 from overlay_layers import reading_metrics
 from desktop_controls import DesktopControls, single_instance, close_handle
-from installation import remote_enabled, system_font
+from installation import remote_enabled
 from telemetry import Sensors
 from fullscreen_theme import FullscreenTheme, Playback
 from vendor_theme import catalog
-from turzx_usb import DeviceUnavailable, close_session, display_image
+from turzx_usb import DeviceUnavailable, close_session, display_image, set_brightness, blank_frame
 
 WIDTH, HEIGHT, PANE = 1920, 480, 640
 MIRROR_WIDTH = WIDTH - PANE
@@ -42,13 +45,13 @@ SCROLL_STEPS = tuple(range(2, 10))
 DEFAULT_STEP = 5
 LINE_HISTORY_LIMIT = 2048
 LEGACY_HISTORY_LIMIT = 200
-FONTS = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 APP_DIR = (Path(sys.executable) if getattr(sys, "frozen", False) else Path(__file__)).parent
 STATE = APP_DIR / "reading-progress.json"
 BOOK_CACHE = APP_DIR / "reader-cache"
 DEFAULT_THEME = "魅蓝 CN（内置）"
 CARD_PREFIX = "SD · "
 LOOP_THEME = "魅蓝 CN（纯动画 · SD 优先）"
+OCEAN_THEME = "海洋馆（纯动画 · SD 优先）"
 NO_LINE_START = "、。，．·：；！？）》」』】〕〉…—％，。；：?!,.;:%)]}"
 NO_LINE_END = "（《「『【〔〈([{"
 PALETTES = {
@@ -58,13 +61,28 @@ PALETTES = {
     "护眼绿": ("#d9e9d3", "#263927"),
 }
 
-@lru_cache(maxsize=10)
-def font(size):
-    return ImageFont.truetype(system_font(FONTS), size, layout_engine=ImageFont.Layout.BASIC)
+def ocean_clip(flip):
+    asset=APP_DIR/"standby"/("ocean-flip.h264" if flip else "ocean-normal.h264")
+    try:
+        if asset.is_file() and 0<asset.stat().st_size<24_000_000:
+            return asset
+    except OSError:
+        pass
+    return None
 
-@lru_cache(maxsize=8192)
-def advance(size, character):
-    return font(size).getlength(character)
+def card_videos():
+    # Firmware 0029 can omit later files from command 99. Query known assets
+    # by path and size; never offer an interrupted transfer as a finished clip.
+    found=set(sd_theme.list_videos())
+    for flip in (True,False):
+        asset=ocean_clip(flip)
+        if asset is not None:
+            name=sd_theme.video_name(asset)
+            if sd_theme.remote_size(sd_theme.video_path(name))==asset.stat().st_size:
+                found.add(name)
+            else:
+                found.discard(name)
+    return tuple(sorted(found,key=str.casefold))
 
 def encoding_for(path):
     with path.open("rb") as source:
@@ -77,21 +95,22 @@ def encoding_for(path):
         return "gb18030"
     return "utf-8-sig"
 
-def break_line(text, start, size):
+def break_line(text, start, size, style=rt.DEFAULT):
     width = 0
     position = start
     while position < len(text):
         character = text[position]
         if character == "\n":
             return text[start:position], position + 1
-        width += advance(size, character)
+        width += rt.advance(size, style.family, character) + (style.spacing if position>start else 0)
         if width > PANE - MARGIN * 2 - 3:
             break
         position += 1
     end = max(start + 1, position)
     if end < len(text) and end - start > 2:
         if text[end] in NO_LINE_START or text[end - 1] in NO_LINE_END:
-            end -= 1
+            while end-start>2 and (text[end] in NO_LINE_START or text[end-1] in NO_LINE_END):
+                end -= 1
         elif text[end - 1].isascii() and text[end - 1].isalnum() and text[end].isascii() and text[end].isalnum():
             space = text.rfind(" ", max(start, end - 12), end)
             if space > start:
@@ -100,12 +119,14 @@ def break_line(text, start, size):
         return text[start:end], end + 1
     return text[start:end], end
 
-def visible_lines(size):
-    return TEXT_HEIGHT // round(size * 1.5)
+def visible_lines(size,style=rt.DEFAULT):
+    return TEXT_HEIGHT // style.pitch(size)
 
 
-def read_lines(path, encoding, offset, size, limit):
+def read_lines(path, encoding, offset, size, limit, style=rt.DEFAULT, skips=(), rule="chapter"):
     """Lay out a short text window and record each wrapped line's seek cookie."""
+    if style.smart or style.clean:
+        return rt.read_window(path,encoding,offset,size,limit,style,skips,break_line,rule)
     with path.open(encoding=encoding) as book:
         book.seek(offset)
         text = book.read(8192).replace("\t", "\u3000")
@@ -114,7 +135,7 @@ def read_lines(path, encoding, offset, size, limit):
         position = 0
         while position < len(text) and len(lines) < limit:
             offsets.append(book.tell())
-            line, end = break_line(text, position, size)
+            line, end = break_line(text, position, size, style)
             lines.append(line.rstrip())
             book.read(end - position)
             position = end
@@ -132,22 +153,37 @@ def source_position(cookie):
 
 
 @lru_cache(maxsize=1)
-def reading_page(lines, size, palette):
+def reading_page(lines, size, palette, style=rt.DEFAULT, progress=None):
     background, foreground = PALETTES[palette]
     page = Image.new("RGB", (PANE, HEIGHT), background)
     draw = ImageDraw.Draw(page)
-    pitch = round(size * 1.5)
-    top = (HEIGHT - (visible_lines(size) - 1) * pitch - size) // 2
+    pitch = style.pitch(size)
+    top = (HEIGHT - (visible_lines(size,style) - 1) * pitch - size) // 2
+    face=rt.font(size,style.family)
     for row, line in enumerate(lines):
-        draw.text((MARGIN, top + row * pitch), line, font=font(size),
-                  fill=foreground, anchor="lt")
+        y=top+row*pitch
+        if style.spacing:
+            x=MARGIN
+            for ch in line:
+                draw.text((x,y),ch,font=face,fill=foreground,anchor="la",stroke_width=int(style.bold))
+                x+=rt.advance(size,style.family,ch)+style.spacing
+        else:
+            draw.text((MARGIN, y), line, font=face, fill=foreground,
+                      anchor="lt", stroke_width=int(style.bold))
+    if progress is not None:
+        color="#73BDD0" if palette=="黑色" else "#537B88"
+        draw.rectangle((0,476,PANE-1,478),fill="#39464E" if palette=="黑色" else "#BAC6C4")
+        if progress:
+            filled=PANE if progress>=1 else max(1,int(progress*PANE))
+            draw.rectangle((0,476,filled-1,478),fill=color)
     return page
 
 
-def render(lines, size, palette, side, metrics=None, theme_frame=0, *, overlay=False, lyrics=None, notice=""):
+def render(lines, size, palette, side, metrics=None, theme_frame=0, *, overlay=False,
+           lyrics=None, notice="", style=rt.DEFAULT, progress=None):
     image = Image.new("RGBA" if overlay else "RGB", (WIDTH, HEIGHT))
     origin = MIRROR_WIDTH if side == "右侧" else 0
-    image.paste(reading_page(tuple(lines), size, palette), (origin, 0))
+    image.paste(reading_page(tuple(lines), size, palette,style,progress), (origin, 0))
     theme_panel.draw_dial(image, 0 if origin else PANE, MIRROR_WIDTH, metrics,
                           theme_frame, background=not overlay, lyrics=lyrics)
     return banner(image, notice, 640 if origin else 1280)
@@ -219,6 +255,9 @@ class ScreenOutput:
     notice: str = ""
     ai_pair: tuple | None = None
     delta: str = ""
+    style: rt.Layout = rt.DEFAULT
+    progress: float | None = None
+    standby: bool = False
 
 def load_state():
     try:
@@ -227,9 +266,46 @@ def load_state():
     except (OSError, ValueError):
         return {}
 
+def write_state(state):
+    temporary=STATE.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
+    temporary.replace(STATE)
+
+
+def encoding_label(codec):
+    if not isinstance(codec,str):
+        return "自动编码"
+    return {"gb18030":"GB18030","utf-16":"UTF-16","utf-8-sig":"UTF-8"}.get(codec,"自动编码")
+
+
+def prepare_book(path,signature,encoding):
+    if path.suffix.lower()==".epub":
+        text=book_cache.epub(BOOK_CACHE,path,signature)
+        encoding="utf-8"
+    else:
+        text=path
+        encoding=encoding or encoding_for(path)
+    with text.open(encoding=encoding) as source:
+        source.read(1024)
+    return text,encoding,text.stat().st_size
+
+
 class Reader:
+    progress_value=None
+    standby=False
+    manual_off=False
+    lock_off=False
+    parked=False
+    applied_light=None
+    light_job=None
     def __init__(self, root):
         self.root = root
+        self._ui = None
+        self.connection = ("pending","")
+        self.save_job = self.status_job = None
+        self.dirty_since = None
+        self.cached_lines = None
+        self.page_deferred = False
         self.path = None
         self.encoding = None
         self.signature = None
@@ -269,6 +345,11 @@ class Reader:
         self.probe_due = 0.
         self.full_player = FullscreenTheme(APP_DIR, self.player, encode_live_frame, encode_overlay)
         self.local_themes = catalog(APP_DIR)
+        self.card_catalog = sd_library.Catalog(APP_DIR)
+        self.player.on_install = self.record_card_install
+        self.card_inventory = None
+        self.card_epoch = 0
+        self.card_message = ""
         self.card_themes = ()
         self.card_job = None
         self.lines = []
@@ -278,6 +359,8 @@ class Reader:
         self.reconnect_job = None
         self.chapter_loading = False
         self.chapter_key = None
+        self.chapter_mode = "auto"
+        self.chapter_rule = "chapter"
         self.chapter_cancel = threading.Event()
         self.chapter_by_number = {}
         self.chapter_by_title = {}
@@ -294,6 +377,32 @@ class Reader:
         preferences = self.state.get("_preferences", {})
         if not isinstance(preferences, dict):
             preferences = {}
+        self.full_player.lyrics.configure(preferences)
+        self.music_info = None
+        self.style = rt.Layout.load(preferences.get("layout"))
+        mode=preferences.get("progress_mode")
+        if mode not in ("整书","章节","隐藏"):
+            mode="隐藏" if preferences.get("chapter_bar") is False else "章节"
+        self.progress_mode=tk.StringVar(value=mode)
+        def saved_level(key):
+            value = preferences.get(key)
+            return value if type(value) is int and 1 <= value <= 100 else 100
+        self.reading_light = saved_level("reading_brightness")
+        self.full_light = saved_level("full_brightness")
+        self.lock_off = preferences.get("lock_off") is True
+        self.exit_off = preferences.get("exit_off") is not False
+        self.lock_animation=tk.BooleanVar(value=preferences.get("lock_animation") is not False)
+        self.movies=media_import.catalog(APP_DIR)
+        self.movie_choice=next(iter(self.movies),"")
+        self.import_job=None
+        self.copying=False
+        self.import_message=""
+        self.import_stop=threading.Event()
+        scene=preferences.get("lock_scene")
+        self.lock_scene=tk.StringVar(value=scene if isinstance(scene,str) and
+                                     (scene=="魅蓝" or scene in self.movies) else "海洋馆")
+        self.skips = self.bounds = ()
+        self.total_bytes=0
         self.screen_mode = preferences.get("screen_mode")
         if self.screen_mode not in ("reading","fullscreen","music","ai"):
             self.screen_mode = "fullscreen"
@@ -325,8 +434,14 @@ class Reader:
         self.side=tk.StringVar(value=side if side in ("左侧","右侧") else "右侧")
         self.flip = tk.BooleanVar(value=preferences.get("reading_flip") is not False)
         theme = preferences.get("full_theme")
-        if not isinstance(theme, str) or (theme not in self.local_themes and theme!=LOOP_THEME and not theme.startswith(CARD_PREFIX)):
+        if not isinstance(theme, str) or (theme not in self.local_themes and theme not in self.movies and theme not in (LOOP_THEME,OCEAN_THEME) and not theme.startswith(CARD_PREFIX)):
             theme = DEFAULT_THEME
+        if theme==OCEAN_THEME and not ocean_clip(preferences.get("theme_flip") is not False):
+            theme=DEFAULT_THEME
+        if theme in self.movies:
+            self.movie_choice=theme
+        elif self.lock_scene.get() in self.movies:
+            self.movie_choice=self.lock_scene.get()
         self.full_theme = tk.StringVar(value=theme)
         self.theme_flip = tk.BooleanVar(value=preferences.get("theme_flip") is not False)
         self.chapter_text = tk.StringVar()
@@ -347,21 +462,55 @@ class Reader:
         self.reading_ai = tk.BooleanVar(value=preferences.get("reading_ai") is True and not self.reading_lyrics.get())
         self.fullscreen_ai = tk.BooleanVar(value=preferences.get("fullscreen_ai") is True and not self.fullscreen_lyrics.get())
         self.alerts = tk.BooleanVar(value=preferences.get("ai_alerts") is True)
-        from desktop_ui import Desktop
-        self.ui=Desktop(self,DEFAULT_THEME,PALETTES,FONT_SIZES,SCROLL_STEPS)
-        root.after(900, self.check_status)
+        if root.state() != "withdrawn":
+            self.ensure_ui()
+        self.schedule_status()
         root.protocol("WM_DELETE_WINDOW", self.minimize_to_background)
         self.desktop = DesktopControls(root, self.show_window, self.close, self.desktop_key,
                                        enable_remote=remote_enabled(APP_DIR))
         self.tray_search = None
+        self.book_jobs=[]
+        self.desktop.on_drop = self.drop_books
         self.desktop.on_chapter = self.open_chapter
-        self.desktop.on_mode = self.ui.mode
+        self.desktop.on_mode = self.tray_mode
         self.desktop.on_resume = self.schedule_resume
         self.desktop.on_panel = self.panel_changed
+        self.desktop.on_session = self.session_changed
+        self.desktop.on_power = self.toggle_power
+        self.standby=(self.lock_off or self.lock_animation.get()) and self.desktop.session_locked is True
+        self.desktop.screen_off = self.screen_off
+        if self.standby:
+            self.schedule_status()
         root.bind("<Map>", self.window_visibility, add="+")
         root.bind("<Unmap>", self.window_visibility, add="+")
         self.sync_chapter_key()
+        self.cleanup_job = root.after(8000, self.prune_cache)
         self.start_hotkeys()
+
+    def ensure_ui(self):
+        if self._ui is None:
+            from desktop_ui import Desktop
+            self._ui = Desktop(self, DEFAULT_THEME, PALETTES, FONT_SIZES, SCROLL_STEPS)
+            self._ui.connected(*self.connection)
+        return self._ui
+
+    @property
+    def ui(self):
+        return self.ensure_ui()
+
+    def tray_mode(self, mode):
+        if self.root.grab_current() is not None:
+            return
+        if mode=="reading" and not self.path:
+            self.show_window()
+            self.open_dialog()
+            return
+        self.select_screen_mode(mode!="reading", music=mode=="music", dashboard=mode=="ai")
+
+    def connection_changed(self, state, message=""):
+        self.connection = (state,message)
+        if self._ui is not None:
+            self._ui.connected(state,message)
 
     def change_delta(self):
         self.save_progress()
@@ -372,7 +521,108 @@ class Reader:
         self.full_theme.set(LOOP_THEME)
         self.select_full_theme()
 
+    def standby_source(self):
+        if self.lock_scene.get().startswith(media_import.PREFIX):
+            movie=self.movies.get(self.lock_scene.get())
+            if movie and movie.asset(self.theme_flip.get()).is_file():
+                return "loop",movie.asset(self.theme_flip.get())
+        return "loop",ocean_clip(self.theme_flip.get()) if self.lock_scene.get()=="海洋馆" else None
+
+    @property
+    def screen_off(self):
+        return self.manual_off or (self.standby and self.lock_off)
+
+    def brightness(self):
+        return self.reading_light if self.screen_mode == "reading" else self.full_light
+
+    def change_light(self, value):
+        value = min(100, max(1, int(value)))
+        if self.brightness() == value:
+            return
+        if self.screen_mode == "reading":
+            self.reading_light = value
+        else:
+            self.full_light = value
+        self.schedule_save()
+        # Coalesce slider movements without stalling long drags or the USB stream.
+        if self.light_job is None and not self.screen_off:
+            self.light_job = self.root.after(70, self.flush_light)
+
+    def flush_light(self):
+        self.light_job = None
+        if not self.closing and not self.screen_off and self.autosend and self.frame:
+            self.queue_frame()
+
+    def set_lock_policy(self, action):
+        self.lock_off = action == "直接息屏"
+        self.lock_animation.set(not self.lock_off)
+        self.toggle_standby()
+
+    def set_exit_policy(self, action):
+        self.exit_off = action == "直接息屏"
+        self.save_progress()
+        if self._ui is not None:
+            self._ui.invalidate()
+
+    def toggle_power(self):
+        if self.closing or self.standby:
+            return
+        self.manual_off = not self.manual_off
+        self.pending = self.image = self.thumb = None
+        self.preview_due = 0
+        if self._ui is not None:
+            self._ui.preview()
+            self._ui.invalidate()
+        self.restart_output()
+
+    def restart_output(self):
+        self.desktop.screen_off = self.screen_off
+        self.schedule_status()
+        self.start_hotkeys()
+        self.sync_chapter_key()
+        if self.refresh_job is not None:
+            self.root.after_cancel(self.refresh_job)
+        self.refresh_interval = 125
+        self.refresh_job = None if self.screen_off else self.root.after(125,self.refresh_theme)
+        if self.autosend:
+            self.compose()
+        elif not self.resume_job and not self.reconnect_job:
+            self.retry_sd()
+
+    def toggle_standby(self):
+        self.session_changed(self.desktop.session_locked is True)
+        self.save_progress()
+        if self._ui is not None:
+            self._ui.invalidate()
+
+    def session_changed(self,locked):
+        standby=locked and (self.lock_animation.get() or self.lock_off)
+        if self.closing or self.standby==standby:
+            return
+        self.standby=standby
+        self.pending=None
+        if standby:
+            self.thumb = self.image = None
+            if self._ui is not None:
+                # Preserve an in-progress chapter search through lock/unlock.
+                if self._ui.chapter.visible:
+                    self._ui.preview()
+                else:
+                    self._ui.release()
+        elif self._ui is not None:
+            self.preview_due = 0
+            self._ui.invalidate()
+        self.restart_output()
+        if standby and self.save_job is not None:
+            self.save_progress()
+
     def panel_changed(self,arrived):
+        if getattr(self,"card_inventory",None) is not None or getattr(self,"card_job",None) is not None:
+            self.card_epoch += 1
+            self.card_inventory = None
+            self.card_message = "设备连接已变化，请重新读取 SD 卡。"
+            self.card_themes = ()
+            self.update_theme_choices()
         if self.closing or not (self.autosend or self.reconnect_job or self.resume_job):
             return
         if self.reconnect_job is not None:
@@ -412,6 +662,7 @@ class Reader:
     def toggle_alerts(self):
         self.alert = ""
         self.watch = Watch()
+        self.schedule_status()
         self.save_progress()
         self.compose()
 
@@ -419,7 +670,20 @@ class Reader:
         messagebox.showinfo("AI · 最近可见记录", (self.watch.summary if self.alerts.get() or self.dashboard or self.ai_visible()
             else "任务状态提醒已关闭") + "\n\n仅显示本机最近记录，未接入的任务不会显示。")
 
+    def schedule_status(self):
+        if not hasattr(self,"status_job"):
+            return
+        if self.status_job is not None:
+            self.root.after_cancel(self.status_job)
+            self.status_job = None
+        if not self.standby and not self.screen_off and (self.dashboard or self.alerts.get() or self.ai_visible()):
+            self.status_job = self.root.after(300, self.check_status)
+        elif self.watch_job is not None:
+            self.watch_job.cancel()
+            self.watch_job = None
+
     def check_status(self):
+        self.status_job = None
         if self.closing:
             return
         if self.watch_job is not None and self.watch_job.done():
@@ -431,26 +695,77 @@ class Reader:
                 self.alert = notice
         if (self.dashboard or self.alerts.get() or self.ai_visible()) and self.watch_job is None:
             self.watch_job = self.monitor_pool.submit(self.scan_watch, self.watch)
-        self.root.after(5000 if self.economical else 2000, self.check_status)
+        self.status_job = self.root.after(5000 if self.economical else 2000, self.check_status)
 
     @staticmethod
     def scan_watch(watch):
         watch.scan()
         return watch
 
+    def drop_books(self,files):
+        if self.closing or self.root.grab_current() is not None or not files:
+            return
+        # Reuse the background worker. Never change the displayed book on drop.
+        job=self.monitor_pool.submit(bookshelf.import_copies,BOOK_CACHE,tuple(files))
+        self.book_jobs.append((job,len(files)))
+        if len(self.book_jobs)==1:
+            self.ui.import_notice("导入中…")
+            self.root.after(50,self.finish_drop)
+
+    def finish_drop(self):
+        if self.closing:
+            return
+        job,count=self.book_jobs[0]
+        if not job.done():
+            self.root.after(60,self.finish_drop)
+            return
+        self.book_jobs.pop(0)
+        try:
+            paths=job.result()
+            if not paths:
+                raise ValueError("请拖入有效的 TXT 或 EPUB 文件，文件夹和空文件无法导入。")
+            self.add_books(paths,count)
+        except (OSError,ValueError,RuntimeError) as exc:
+            self.ui.import_notice("")
+            messagebox.showwarning("导入失败",str(exc),parent=self.root)
+        if self.book_jobs and not self.closing:
+            self.root.after(50,self.finish_drop)
+
+    def add_books(self,paths,count):
+        current=bookshelf.shelves(self.state)
+        known={Path(p) for p in current}
+        added=[str(p) for p in paths if p not in known]
+        if added:
+            self.commit_shelf(dict(self.state,_shelf=added+current))
+        self.ui.shelf_page=0
+        if self.ui.view=="shelf":
+            self.ui.shelf_message=f"新增 {len(added)} 本 · 已有 {len(paths)-len(added)} 本 · 重复或无效 {count-len(paths)} 项"
+        notice=f"新增 {len(added)} 本" if added else "已在书架"
+        if count>len(paths):
+            notice=f"新增 {len(added)} / {count} 本"
+        self.ui.import_notice(notice)
+
     def open_dialog(self, _event=None):
-        filename = filedialog.askopenfilename(filetypes=[("小说", "*.txt *.epub"), ("EPUB 电子书","*.epub"), ("TXT 小说", "*.txt"), ("所有文件", "*.*")])
+        filename = filedialog.askopenfilename(filetypes=[("小说", "*.txt *.epub"), ("EPUB 电子书","*.epub"), ("TXT 小说", "*.txt")])
         if filename:
             try:
-                self.open_book(Path(filename))
-            except (OSError, ValueError) as exc:
+                self.ui.open_shelf_book(bookshelf.library_copy(BOOK_CACHE,filename))
+            except (OSError, ValueError, RuntimeError) as exc:
                 messagebox.showerror("无法打开小说", str(exc))
 
     def refresh_theme(self):
-        if self.closing:
+        if self.closing or self.screen_off is True:
+            self.refresh_job = None
             return
         if self.autosend:
-            self.compose(periodic=True)
+            if (self.refresh_interval >= 5000 and self.frame and self.frame.source
+                    and self.frame.source[0] == "loop"):
+                # Selection, rotation, resume and session changes compose immediately.
+                # A heartbeat needs no page, preview, file lookup or AI snapshot.
+                if self.future is None:
+                    self.queue_frame()
+            else:
+                self.compose(periodic=True)
         self.refresh_job=self.root.after(self.refresh_interval if self.autosend else 650, self.refresh_theme)
 
     def export_page(self):
@@ -481,21 +796,126 @@ class Reader:
                 self.open_book(self.path,start_display=False)
                 messagebox.showwarning("无法使用此编码",str(exc))
 
-    def open_book(self, path, start_display=True):
-        path = path.resolve()
-        choice = self.text_encoding.get()
-        encoding = {"UTF-8": "utf-8-sig", "GB18030": "gb18030", "UTF-16": "utf-16"}.get(choice)
-        metadata = path.stat()
-        signature = [metadata.st_size, metadata.st_mtime_ns]
-        if path.suffix.lower() == ".epub":
-            text_path = book_cache.epub(BOOK_CACHE, path, signature)
-            encoding = "utf-8"
+    def commit_shelf(self,updated):
+        # A failed replace must leave the live book, index and hotkeys untouched.
+        write_state(updated)
+        self.state=updated
+        bookshelf.thumbnail.cache_clear()
+        if self._ui is not None:
+            self._ui.invalidate()
+
+    def remove_book(self,path):
+        current=self.path==path
+        updated=bookshelf.revised(self.state,path)
+        if current and self.screen_mode=="reading":
+            prefs=updated.get("_preferences")
+            updated["_preferences"]=dict(prefs if isinstance(prefs,dict) else {},screen_mode="fullscreen")
+        self.commit_shelf(updated)
+        if not current:
+            return
+        self.chapter_cancel.set()
+        self.chapter_key=None
+        self.chapter_loading=False
+        self.chapter_by_number.clear()
+        self.chapter_by_title.clear()
+        self.chapter_text.set("")
+        self.chapter_note.set("输入章号或选择章节")
+        self.chapter_mode,self.chapter_rule="auto","chapter"
+        self.skips=self.bounds=()
+        self.path=self.encoding=self.signature=None
+        self.progress_value=None
+        self.text_path=None
+        self.total_bytes=0
+        self.text_encoding.set("自动编码")
+        self.page_deferred=False
+        self.cached_lines=None
+        self.history,self.legacy_history,self.forward_offsets=[0],[],[]
+        self.lines=[]
+        self.page_number=1
+        self.before_music=False
+        if self.tray_search:
+            self.tray_search.cancel()
+        if self.screen_mode=="reading":
+            self.image=self.thumb=None
+            self.select_screen_mode(True)
         else:
-            text_path = path
-            if encoding is None:
-                encoding = encoding_for(path)
-        self.text_path = text_path
-        entry = self.state.get(str(path), {})
+            self.start_hotkeys()
+
+    def relocate_book(self,old,new):
+        new=new.resolve(strict=True)
+        if not new.is_file() or not new.stat().st_size:
+            raise ValueError("请选择非空的书籍文件。")
+        if old.is_file() and old!=new:
+            raise ValueError("原文件已恢复，请直接打开原书。")
+        entry=self.state.get(str(old))
+        entry=dict(entry) if isinstance(entry,dict) else {}
+        bookshelf.revised(self.state,old,new,entry)  # Reject collisions before copying.
+        info=new.stat()
+        signature=[info.st_size,info.st_mtime_ns]
+        changed=entry.get("signature")!=signature
+        if changed:
+            if not messagebox.askyesno("文件与原记录不一致",
+                    f"原书：{old.name}\n所选文件：{new}\n\n文件大小或修改时间不同，可能是另一个版本。"
+                    "继续后会按正文长度换算进度和翻页历史，位置可能有偏差。\n\n确认使用这个文件吗？",
+                    default="no",icon="warning",parent=self.root):
+                return False
+            if self.closing:
+                return False
+            # Windows dialogs run a nested event loop. Use the latest live entry.
+            entry=self.state.get(str(old))
+            entry=dict(entry) if isinstance(entry,dict) else {}
+        new=bookshelf.library_copy(BOOK_CACHE,new)
+        updated=bookshelf.revised(self.state,old,new,entry)
+        info=new.stat()
+        signature=[info.st_size,info.st_mtime_ns]
+        codec=entry.get("encoding")
+        if codec not in ("utf-8-sig","utf-16","gb18030","utf-8"):
+            codec=None
+        try:
+            data=prepare_book(new,signature,codec)
+            if changed:
+                bookshelf.remap_history(entry,*data)
+        except UnicodeError:
+            if not changed or new.suffix.lower()!=".txt":
+                raise
+            data=prepare_book(new,signature,None)
+            bookshelf.remap_history(entry,*data)
+        text,encoding,total=data
+        history=entry.get("line_history") or entry.get("history")
+        offset=history[-1] if valid_offsets(history,LINE_HISTORY_LIMIT) else 0
+        if offset:
+            with text.open(encoding=encoding) as book:
+                book.seek(offset)
+                if not book.read(1):
+                    raise ValueError("无法恢复原有阅读位置，已保留原记录。")
+        final=new.stat()
+        if signature!=[final.st_size,final.st_mtime_ns]:
+            raise ValueError("文件在核对期间发生变化，请重新选择。")
+        entry.update(signature=signature,encoding=encoding,text_bytes=total)
+        self.commit_shelf(updated)
+        if self.path==old or (self.path is None and updated.get("_last_book")==str(new)):
+            self.text_encoding.set(encoding_label(encoding))
+            self.open_book(new,start_display=False,prepared=(signature,data))
+        return True
+
+    def open_book(self, path, start_display=True, *, prepared=None):
+        path=path.resolve()
+        entry=self.state.get(str(path),{})
+        if prepared is None:
+            metadata=path.stat()
+            signature=[metadata.st_size,metadata.st_mtime_ns]
+            choice=self.text_encoding.get()
+            if (self.path is None and not start_display and isinstance(entry,dict)
+                    and entry.get("signature")==signature and choice=="自动编码"):
+                choice=encoding_label(entry.get("encoding"))
+                self.text_encoding.set(choice)
+            codec={"UTF-8":"utf-8-sig","GB18030":"gb18030","UTF-16":"utf-16"}.get(choice)
+            data=prepare_book(path,signature,codec)
+        else:
+            signature,data=prepared
+        self.progress_value=None
+        text_path,encoding,self.total_bytes=data
+        self.text_path=text_path
         if (not isinstance(entry, dict) or entry.get("signature") != signature
                 or entry.get("encoding", encoding) != encoding):
             entry = {}
@@ -504,7 +924,10 @@ class Reader:
             restored = [0]
         line_history = entry.get("line_history")
         self.path, self.encoding, self.signature = path, encoding, signature
-        if (entry.get("line_size") == self.layout_size
+        modes=self.state.get("_chapter_modes")
+        mode=modes.get(str(path)) if isinstance(modes,dict) else None
+        self.chapter_mode=(mode if isinstance(mode,str) and mode in chapters.RULES else "auto") if path.suffix.lower()==".txt" else "chapter"
+        if (entry.get("line_size") == self.layout_size and rt.Layout.load(entry.get("layout"))==self.style
                 and valid_offsets(line_history, LINE_HISTORY_LIMIT)
                 and line_history[-1] == restored[-1]):
             self.history = line_history
@@ -514,17 +937,26 @@ class Reader:
             self.legacy_history = restored[:-1]
         page_number = entry.get("page", 1)
         self.page_number = page_number if type(page_number) is int and page_number > 0 else 1
-        self.state["_last_book"] = str(path)
+        bookshelf.remember(self.state,path)
         if start_display or self.root.state()!="withdrawn" or self.screen_mode=="reading":
             self.start_chapter_scan(path, encoding, tuple(signature))
         else:
             self.chapter_cancel.set()
             self.chapter_key=None
+            self.skips = self.bounds = ()
             self.chapter_by_title.clear()
             self.chapter_by_number.clear()
         self.root.focus_set()
-        self.ui.invalidate()
-        self.refresh()
+        if self._ui is not None:
+            self._ui.invalidate()
+        self.cached_lines = None
+        self.page_deferred = (not start_display and self.root.state()=="withdrawn"
+                              and self.screen_mode!="reading")
+        if self.page_deferred:
+            self.lines = []
+            self.forward_offsets = []
+        else:
+            self.refresh()
         if start_display:
             self.select_screen_mode(False)
 
@@ -535,11 +967,34 @@ class Reader:
         path = Path(saved) if isinstance(saved, str) and saved else None
         return path if path and path.is_file() else None
 
+    def set_chapter_mode(self,mode):
+        if not self.path or self.path.suffix.lower()!=".txt" or mode not in chapters.RULES:
+            return
+        if mode==self.chapter_mode:
+            return
+        modes=self.state.get("_chapter_modes")
+        if not isinstance(modes,dict):
+            modes=self.state["_chapter_modes"]={}
+        if mode=="auto":
+            modes.pop(str(self.path),None)
+        else:
+            modes[str(self.path)]=mode
+        self.chapter_mode=mode
+        self.start_chapter_scan(self.path,self.encoding,tuple(self.signature))
+        self.cached_lines=None
+        if not self.page_deferred:
+            self.refresh()
+        self.save_progress()
+
     def start_chapter_scan(self, path, encoding, signature):
-        key = path, encoding, signature
+        clean=self.style.clean
+        mode=self.chapter_mode
+        key = path, encoding, signature, clean, mode
         if key == self.chapter_key:
             return
         self.chapter_key = key
+        self.chapter_rule="chapter" if mode=="auto" else mode
+        self.skips = self.bounds = ()
         self.chapter_cancel.set()
         stop = self.chapter_cancel = threading.Event()
         self.chapter_by_number.clear()
@@ -552,9 +1007,15 @@ class Reader:
         text_path=self.text_path
         def index_book():
             try:
-                result = book_cache.chapter_index(BOOK_CACHE,path,text_path,encoding,signature,stop,chapters.scan)
-            except (OSError, ValueError) as error:
-                result = error
+                scanner=partial(chapters.scan,rule=mode)
+                result=book_cache.chapter_index(BOOK_CACHE,path,text_path,encoding,signature,stop,
+                                                scanner,rule=mode if path.suffix.lower()==".txt" else None)
+                rule=chapters.selected_rule(mode,result)
+                skips=rt.duplicates(text_path,encoding,result,stop,rule) if clean and not stop.is_set() else ()
+                result=(result,skips,rule)
+            except Exception as error:
+                # Always finish the UI poll, including unexpected parser failures.
+                result = error.with_traceback(None)
             done.put(result)
 
         threading.Thread(target=index_book, daemon=True).start()
@@ -573,13 +1034,33 @@ class Reader:
             self.chapter_note.set("章节读取失败，请检查编码")
             return
         self.chapter_loading = False
+        old_rule=self.chapter_rule
+        result,self.skips,self.chapter_rule=result
+        hidden={start for start,_ in self.skips}
+        result=[c for c in result if c.offset not in hidden]
+        self.bounds=tuple(source_position(c.offset) for c in result)
+        if self.skips or (self.style.smart and old_rule!=self.chapter_rule):
+            self.cached_lines=None
+            for start,end in self.skips:
+                if source_position(start)<=source_position(self.history[-1])<source_position(end):
+                    self.history=[next((c.offset for c in result if c.offset==end),end)]
+                    if source_position(end)>=self.total_bytes:
+                        self.history=[result[-1].offset] if result else [0]
+            if not self.page_deferred:
+                self.refresh()
+        elif self.progress_mode.get()=="章节" and self.lines:
+            self.update_progress()
+            if not self.fullscreen:
+                self.compose()
         for chapter in result:
             self.chapter_by_number.setdefault(chapter.number, chapter)
             title = chapter.title
             if title in self.chapter_by_title:
                 title = f"{title}（位置 {chapter.offset}）"
             self.chapter_by_title[title] = chapter
-        self.chapter_note.set(f"{len(result)} 章" if result else "未识别到数字章名")
+        unit="集" if self.chapter_rule=="episode" else chapters.LABELS[self.chapter_rule]
+        count=f"{len(result)} {unit}" if result else "未找到匹配章节"
+        self.chapter_note.set(count+(f" · 已隐藏 {len(self.skips)} 个重复章节" if self.skips else ""))
 
     def window_visibility(self, event):
         if event.widget is self.root and not self.closing:
@@ -589,11 +1070,15 @@ class Reader:
         if self.closing:
             return
         hidden = self.root.state() in ("withdrawn", "iconic")
+        if not hidden:
+            self.desktop.enable_drop()
+            if self._ui is None:
+                self.ensure_ui()
         if not hidden and self.tray_search:
             self.tray_search.cancel()
         # Respect an existing custom Ctrl+G even if its mode is currently inactive.
         available = hotkeys.parse("Ctrl+G") not in (hotkeys.parse(k) for k in self.hotkey_pair)
-        self.desktop.set_chapter_key(hidden and available)
+        self.desktop.set_chapter_key(hidden and available and not self.standby and not self.manual_off)
 
     def open_chapter(self):
         if self.closing:
@@ -631,7 +1116,9 @@ class Reader:
         self.page_number = 1
         if self.root.state() not in ("withdrawn", "iconic"):
             self.root.focus_set()
-        self.chapter_note.set(f"已跳到第 {chapter.number} 章")
+        label=(f"Episode {chapter.number}" if self.chapter_rule=="episode" else
+               f"第 {chapter.number} {chapters.LABELS[self.chapter_rule]}")
+        self.chapter_note.set("已跳到"+label)
         self.refresh()
         return "break"
 
@@ -660,8 +1147,11 @@ class Reader:
         self.cancel_hotkey_retry()
         if self.closing:
             return
-        if self.desktop.local_filter is not None:
-            self.desktop.local_filter.set_reading(self.path and not self.fullscreen)
+        if self.standby or self.manual_off:
+            self.desktop.set_reading(False)
+            self.desktop.clear_keys()
+            return
+        self.desktop.set_reading(bool(self.path and not self.fullscreen))
         bindings = self.parse_hotkeys(self.hotkey_pair)
         active = self.active_hotkeys(bindings)
         if self.desktop.set_keys(active, partial=True):
@@ -675,14 +1165,14 @@ class Reader:
         self.hotkey_retry = self.root.after(2500, self.retry_hotkeys)
 
     def desktop_key(self, action, *, remote=False):
-        if self.closing:
+        if self.closing or self.standby or self.manual_off:
             return
         grab=self.root.grab_current()
         if grab is not None:
             if action in (hotkeys.PREVIOUS,hotkeys.NEXT) and hasattr(grab,"step_selection"):
                 grab.step_selection(-1 if action==hotkeys.PREVIOUS else 1)
             return
-        if self.ui.chapter.editing() and action in (hotkeys.PREVIOUS,hotkeys.NEXT):
+        if self._ui is not None and self._ui.chapter.editing() and action in (hotkeys.PREVIOUS,hotkeys.NEXT):
             self.ui.chapter.step(-1 if action==hotkeys.PREVIOUS else 1)
             return
         if action == hotkeys.SWITCH:
@@ -714,7 +1204,7 @@ class Reader:
         self.save_progress()
 
     def reading_keys(self):
-        return self.path and not self.fullscreen and not self.ui.view and not self.ui.chapter.editing()
+        return not self.screen_off and self.path and not self.fullscreen and not self.ui.view and not self.ui.chapter.editing()
 
     def key_previous(self, event):
         if self.reading_keys():
@@ -726,14 +1216,66 @@ class Reader:
             self.next()
             return "break"
 
+    def type_sample(self):
+        size=self.layout_size
+        style=self.style
+        first="　　" if style.smart else ""
+        text=first+"远山浮在薄雾里，白帆顺着江水缓缓向前。岸边的灯一盏一盏亮了起来。"
+        lines=[]
+        pos=0
+        while pos<len(text) and len(lines)<3:
+            line,pos=break_line(text,pos,size,style)
+            lines.append(line)
+        top=(HEIGHT-(visible_lines(size,style)-1)*style.pitch(size)-size)//2
+        count=2 if size+style.pitch(size)<=104 else 1
+        y=max(0,top-(116-size-(count-1)*style.pitch(size))//2)
+        return reading_page(tuple(lines[:count]),size,self.palette.get(),style).crop((0,y,PANE,y+116))
+
+    def change_layout(self,**changes):
+        new=rt.Layout.load({**self.style.save(),**changes})
+        if new==self.style:
+            return
+        if self.path:
+            self.reflow_history()
+        reset_index=new.clean!=self.style.clean
+        self.style=new
+        self.cached_lines=None
+        if self.path and reset_index:
+            self.start_chapter_scan(self.path,self.encoding,tuple(self.signature))
+        self.settings_changed()
+        if self._ui is not None:
+            self._ui.invalidate()
+
+    def reflow_history(self):
+        anchors = self.legacy_history + self.history[:-1:visible_lines(self.layout_size,self.style)]
+        self.legacy_history = anchors[-(LEGACY_HISTORY_LIMIT - 1):]
+        self.history = [self.history[-1]]
+
+    def update_progress(self):
+        # Source positions refer to the TXT or extracted EPUB, including decoder cookies.
+        mode=self.progress_mode.get()
+        self.progress_value=None
+        if not self.path or self.page_deferred or not self.total_bytes or mode=="隐藏":
+            return
+        offset=self.history[-1]
+        finished=bool(self.lines) and not self.forward_offsets
+        if mode=="整书":
+            self.progress_value=1.0 if finished else min(1.0,source_position(offset)/self.total_bytes)
+        elif self.bounds:
+            self.progress_value=rt.chapter_fraction(offset,self.bounds,self.total_bytes,finished)
+
+    def progress_changed(self):
+        self.update_progress()
+        self.save_progress()
+        if not self.fullscreen:
+            self.compose()
+
     def settings_changed(self, _event=None):
         self.root.focus_set()
         size = int(self.size.get())
         if size != self.layout_size:
             # Keep spaced anchors so backward scrolling can re-wrap in the new size.
-            anchors = self.legacy_history + self.history[:-1:visible_lines(self.layout_size)]
-            self.legacy_history = anchors[-(LEGACY_HISTORY_LIMIT - 1):]
-            self.history = [self.history[-1]]
+            self.reflow_history()
             self.layout_size = size
         self.refresh()
         self.save_progress()
@@ -754,7 +1296,7 @@ class Reader:
                 continue
             try:
                 _, offsets = read_lines(getattr(self,"text_path",self.path), self.encoding, anchor, self.layout_size,
-                                        3 * visible_lines(FONT_SIZES[0]))
+                                        3 * visible_lines(FONT_SIZES[0]),self.style,self.skips,self.chapter_rule)
             except (OSError, ValueError):
                 break
             preceding = [offset for offset in offsets if source_position(offset) < source_position(stop)]
@@ -779,28 +1321,54 @@ class Reader:
             self.refresh()
 
     def refresh(self):
+        self.page_deferred = False
         if not self.path:
             return
-        shown = visible_lines(self.layout_size)
+        shown = visible_lines(self.layout_size,self.style)
         try:
-            lines, offsets = read_lines(getattr(self,"text_path",self.path), self.encoding, self.history[-1], self.layout_size,
-                                        shown + max(SCROLL_STEPS))
+            # Keep just a short window of reflowed text and seek cookies.
+            # Cache hits work in either direction, without retaining page images.
+            path = getattr(self,"text_path",self.path)
+            info = path.stat()
+            key = (path,info.st_size,info.st_mtime_ns,self.encoding,self.layout_size,self.style,self.skips,self.chapter_rule)
+            offset = self.history[-1]
+            limit = shown + max(SCROLL_STEPS)
+            cached = getattr(self,"cached_lines",None)
+            i = cached[2].index(offset) if cached and cached[0]==key and offset in cached[2] else -1
+            if i<0 or i+limit>len(cached[2]):
+                text, positions = read_lines(path,self.encoding,offset,self.layout_size,limit+2*shown,self.style,self.skips,self.chapter_rule)
+                self.cached_lines = (key,text,positions)
+                i = 0
+            _, text, positions = self.cached_lines
+            lines, offsets = text[i:i+limit], positions[i:i+limit]
         except (OSError, ValueError) as exc:
             self.forward_offsets = []
             self.note.set("无法按当前编码读取，请在上方选择 TXT 编码。" if isinstance(exc, UnicodeError)
                           else f"读取页面失败：{exc}")
             return
+        if offsets:
+            self.history[-1]=offsets[0]
         self.lines = lines[:shown] or ["文件没有正文。"]
         self.forward_offsets = offsets[1:1 + max(0, len(offsets) - shown)]
+        self.update_progress()
         self.state[str(self.path)] = {
             "signature": self.signature, "encoding": self.encoding,
             "history": [*self.legacy_history, self.history[-1]], "page": self.page_number,
             "line_history": self.history.copy(), "line_size": self.layout_size,
+            "layout":self.style.save(), "text_bytes":self.total_bytes,
+            "finished":bool(lines) and not self.forward_offsets,
         }
+        self.schedule_save()
         self.compose()
 
     def theme_source(self):
         selection = self.full_theme.get()
+        if selection==OCEAN_THEME:
+            asset=ocean_clip(self.theme_flip.get())
+            return ("loop",asset) if asset else None
+        if selection.startswith(media_import.PREFIX) and selection in self.movies:
+            asset=self.movies[selection].asset(self.theme_flip.get())
+            return ("loop",asset) if asset.is_file() else None
         if selection==LOOP_THEME:
             return "loop",None
         if selection.startswith(CARD_PREFIX):
@@ -810,12 +1378,14 @@ class Reader:
         return None
 
     def update_theme_choices(self):
-        choices = (DEFAULT_THEME, LOOP_THEME, *self.local_themes, *self.card_themes)
+        ocean=(OCEAN_THEME,) if ocean_clip(True) and ocean_clip(False) else ()
+        imports=vars(self).get("movies",{})
+        choices = (DEFAULT_THEME, LOOP_THEME, *ocean, *imports, *self.local_themes, *self.card_themes)
         selection = self.full_theme.get()
         if selection.startswith(CARD_PREFIX) and selection not in choices:
             choices += (selection,)
         self.theme_names=choices
-        if hasattr(self,"ui"):self.ui.invalidate()
+        if getattr(self,"_ui",None):self._ui.invalidate()
 
     def output_flip(self):
         return self.theme_flip.get() if self.fullscreen else self.flip.get()
@@ -829,7 +1399,7 @@ class Reader:
         if self.screen_mode=="fullscreen":
             self.save_progress()
         self.image = self.thumb = None
-        self.ui.preview()
+        if self._ui is not None:self._ui.preview()
         self.preview_due = 0
         self.select_screen_mode(True)
 
@@ -857,7 +1427,9 @@ class Reader:
         if self.turn is not turn:
             raise ValueError("歌曲已切换，请重新选择。")
         self.player.suspend()
-        return sd_theme.install_turn(turn.clip)
+        name=sd_theme.install_turn(turn.clip)
+        self.card_catalog.installed(name,turn.clip.st_size)
+        return name
 
     def finish_turn(self,turn):
         if self.closing:
@@ -866,6 +1438,9 @@ class Reader:
             self.root.after(80,self.finish_turn,turn)
             return
         job,self.card_job=self.card_job,None
+        self.card_inventory=None
+        self.card_message=""
+        self.refresh_card_view()
         try:
             name=CARD_PREFIX+job.result()
         except (OSError,ValueError) as error:
@@ -878,29 +1453,225 @@ class Reader:
             self.full_theme.set(name)
             self.select_full_theme()
 
-    def read_card_themes(self):
-        if self.card_job is not None:
+    def import_media(self):
+        if self.import_job is not None or self.copying:
             return
-        if self.music:
-            self.executor.submit(self.stop_audio)
-        self.card_job = self.executor.submit(sd_theme.list_videos)
-        self.note.set("正在读取小屏 SD 卡上的视频…")
-        self.root.after(70, self.finish_card_themes)
+        path = filedialog.askopenfilename(parent=self.root,title="导入视频或图片",
+            filetypes=[("视频或图片"," ".join("*"+s for s in sorted(media_import.FORMATS))),
+                       ("视频","*.mp4 *.mov *.mkv *.gif *.avi *.webm *.m4v"),
+                       ("静态图片","*.jpg *.jpeg *.png *.webp")])
+        if path and not self.closing:
+            self.start_import(Path(path))
 
-    def finish_card_themes(self):
+    def start_import(self,path):
+        if self.import_job is not None:
+            return
+        self.import_stop.clear()
+        self.import_status = "正在准备…"
+        self.import_message = ""
+        # Transcoding cannot occupy the USB worker or the sensor executor.
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="Import")
+        self.import_job=pool.submit(media_import.convert,APP_DIR,path,self.import_stop,
+                                    lambda text:setattr(self,"import_status",text))
+        pool.shutdown(wait=False)
+        self.poll_import()
+
+    def poll_import(self):
+        if self.closing:
+            return
+        if not self.import_job.done():
+            if self.import_message!=self.import_status:
+                self.import_message=self.import_status
+                self.refresh_card_view()
+            self.root.after(220,self.poll_import)
+            return
+        job,self.import_job=self.import_job,None
+        try:
+            clip=job.result()
+            self.movies[clip.label]=clip
+            self.movie_choice=clip.label
+            self.import_message="已保存到电脑，可直接播放或设为待机。"
+            self.update_theme_choices()
+        except (OSError,ValueError) as err:
+            self.import_message=str(err)
+        self.refresh_card_view()
+
+    def use_movie(self,scene=False):
+        clip=self.movies.get(self.movie_choice)
+        if not clip:
+            return
+        if not clip.asset(self.theme_flip.get()).is_file():
+            self.import_message="本地文件缺失，请重新导入。"
+            self.refresh_card_view()
+            return
+        if scene:
+            self.lock_scene.set(clip.label)
+            self.set_lock_policy("播放待机动画")
+            self.import_message="已设为电脑锁屏动画。"+("退出续播请先写入 SD 卡。" if not self.exit_off else "")
+            self.refresh_card_view()
+        else:
+            self.full_theme.set(clip.label)
+            self.select_full_theme()
+
+    def write_movie(self):
+        clip=self.movies.get(self.movie_choice)
+        if not clip or self.card_job is not None or self.copying or self.standby or self.import_job is not None:
+            return
+        flip=self.theme_flip.get()
+        self.copying=True
+        self.pending=None
+        self.import_message="正在核对 SD 卡并写入，请保持 USB 连接…"
+        self.refresh_card_view()
+        self.card_job=self.executor.submit(self.copy_movie,clip,flip,self.card_epoch)
+        self.root.after(120,self.finish_movie_copy,clip,flip,self.card_epoch,self.screen_mode)
+
+    def copy_movie(self,clip,flip,epoch):
+        if self.card_epoch!=epoch or self.closing or self.standby:
+            raise ValueError("连接或会话已变化，请重试。")
+        asset=clip.asset(flip)
+        try:
+            sd_library.capacity()
+            name=sd_theme.video_name(asset)
+            size=asset.stat().st_size
+            existing=sd_theme.remote_size(sd_theme.owned_path(name))
+            if existing and existing!=size:
+                raise ValueError("卡上同名文件长度异常，已停止写入。")
+            if not existing:
+                self.stop_audio()
+                self.player.suspend()
+                if self.card_epoch!=epoch or self.closing or self.standby:
+                    raise ValueError("连接或会话已变化，请重试。")
+                sd_theme.install(asset,expected=name)
+            self.card_catalog.installed(name,size,clip.label+(" · 180°" if flip else " · 正向"))
+            self.player.failures.pop(asset,None)
+            return name
+        finally:
+            if self.parked:
+                close_session()
+
+    def finish_movie_copy(self,clip,flip,epoch,mode):
         if self.closing:
             return
         if not self.card_job.done():
-            self.root.after(70, self.finish_card_themes)
+            self.root.after(120,self.finish_movie_copy,clip,flip,epoch,mode)
+            return
+        job,self.card_job=self.card_job,None
+        self.copying=False
+        self.card_inventory=None
+        try:
+            name=CARD_PREFIX+job.result()
+            if self.card_epoch!=epoch:
+                raise ValueError("连接已变化，请刷新 SD 卡核对。")
+            if name not in self.card_themes:
+                self.card_themes+=(name,)
+            self.update_theme_choices()
+            self.import_message="已核实 SD 卡文件。"
+            if (not self.standby and not self.screen_off and self.screen_mode==mode and
+                    self.theme_flip.get()==flip and self.movie_choice==clip.label and
+                    self._ui is not None and self._ui.view=="movies"):
+                self.use_movie()
+                return
+        except (OSError,ValueError) as err:
+            self.import_message="写入失败 · "+str(err)
+        if self.autosend:
+            self.compose()
+        if self._ui is not None and self._ui.view=="library":
+            self.read_card_themes()
+        self.refresh_card_view()
+
+    def record_card_install(self,name,size):
+        key = self.full_player.key
+        title = None
+        if key and key[0][0]=="file" and name.startswith("reader-theme-"):
+            title = key[0][1].stem+(" · 180°" if key[1] else " · 正向")
+        self.card_catalog.installed(name,size,title)
+
+    def refresh_card_view(self):
+        if self._ui is not None and self._ui.view in ("library","movies"):
+            self._ui.invalidate()
+
+    def read_card_themes(self):
+        if self.card_job is None:
+            self.start_card_work(None)
+
+    def play_card_video(self,item):
+        if (self.card_job is not None or not self.card_inventory or
+                item not in self.card_inventory.files or not item.complete):
+            return
+        self.full_theme.set(CARD_PREFIX+item.name)
+        self.select_full_theme()
+
+    def delete_card_video(self,item):
+        card = self.card_inventory
+        if (not card or item not in card.files or self.card_job is not None
+                or not item.removable or item.name==card.active or self.standby):
+            return
+        text = (f"从小屏 SD 卡永久删除此视频？\n\n{item.name}\n"
+                f"{item.title or sd_library.describe(item.name)}   ·   {sd_library.units(item.size)}\n\n"
+                "只删除卡内这一份，无法撤销。电脑上的文件不受影响。"
+                "\n内置动画或主题在下次使用时可能会重新写入。")
+        if not messagebox.askyesno("删除 SD 卡视频",text,parent=self.root,default="no",icon="warning"):
+            return
+        if (not self.closing and self.card_inventory is card and self.card_job is None
+                and not self.standby and self._ui and self._ui.view=="library"):
+            self.start_card_work(item)
+
+    def start_card_work(self,item):
+        self.card_message = "正在核对并删除…" if item else "正在读取小屏 SD 卡…"
+        epoch = self.card_epoch
+        extras = tuple(s[len(CARD_PREFIX):] for s in self.theme_names if s.startswith(CARD_PREFIX))
+        self.card_job = self.executor.submit(self.card_work,epoch,self.card_inventory,item,extras)
+        self.refresh_card_view()
+        self.root.after(70,self.finish_card_themes,epoch,item)
+
+    def card_work(self,epoch,card,item,extras):
+        def cancelled():
+            return self.closing or self.card_epoch!=epoch or self.standby
+        try:
+            if item:
+                if cancelled():
+                    raise ValueError("已取消删除，请刷新。")
+                self.stop_video()
+                self.card_catalog.remove(card,item,self.player,cancelled)
+            return self.card_catalog.scan(self.player,extras)
+        finally:
+            if self.parked:
+                close_session()
+
+    def finish_card_themes(self,epoch,item):
+        if self.closing:
+            return
+        if not self.card_job.done():
+            self.root.after(70,self.finish_card_themes,epoch,item)
             return
         job, self.card_job = self.card_job, None
         try:
-            self.card_themes = tuple(CARD_PREFIX + name for name in job.result())
-        except OSError as error:
-            self.note.set("读取失败 · "+str(error))
-            return
+            card = job.result()
+            if self.card_epoch!=epoch:
+                raise ValueError("设备连接已变化，请刷新核对。")
+            if item and card.active=="" and self.screen_mode=="fullscreen" and not self.screen_off:
+                selected = self.full_theme.get()
+                if selected.startswith(CARD_PREFIX) and selected!=CARD_PREFIX+item.name:
+                    from dataclasses import replace
+                    card = replace(card,active=selected[len(CARD_PREFIX):])
+            self.card_inventory = card
+            self.card_themes = tuple(CARD_PREFIX+v.name for v in card.files if v.complete)
+            self.card_message = ""
+            if item:
+                if any(v.name==item.name for v in card.files):
+                    self.card_message = "卡内仍有同名文件，请核对。"
+                else:
+                    self.card_message = "已删除 1 个视频，容量已刷新。"
+                    if self.full_theme.get()==CARD_PREFIX+item.name:
+                        self.full_theme.set(DEFAULT_THEME)
+                        self.save_progress()
+        except (OSError,ValueError) as error:
+            self.card_inventory = None
+            self.card_themes = ()
+            self.card_message = ("请刷新核对删除结果 · " if item else "读取失败 · ")+str(error)
         self.update_theme_choices()
-        messagebox.showinfo("SD 卡视频", f"已找到 {len(self.card_themes)} 个视频。请在全屏主题下拉列表选择。")
+        if item and self.autosend and not self.screen_off:
+            self.compose()
 
     def draw_preview(self, image):
         self.image = image
@@ -910,10 +1681,49 @@ class Reader:
     def ai_visible(self):
         if self.music or getattr(self,"dashboard",False):
             return False
-        if self.fullscreen and hasattr(self,"full_theme") and (self.full_theme.get()==LOOP_THEME or self.full_theme.get().startswith(CARD_PREFIX)):
+        if self.fullscreen and hasattr(self,"full_theme") and (self.full_theme.get() in (LOOP_THEME,OCEAN_THEME) or self.full_theme.get().startswith((CARD_PREFIX,media_import.PREFIX))):
             return False
         flag = getattr(self,"fullscreen_ai" if self.fullscreen else "reading_ai",None)
         return bool(flag and flag.get())
+
+    def adjust_lyrics(self, source, delta):
+        lyrics = self.full_player.lyrics
+        if lyrics.source() == source:
+            lyrics.adjust(source, delta)
+            self.schedule_save()
+            self.preview_due = 0
+        if self._ui is not None:
+            self._ui.invalidate()
+
+    def lyric_directory(self):
+        lyrics = self.full_player.lyrics
+        path = filedialog.askdirectory(parent=self.root, title="选择本地 LRC 目录",
+                                       initialdir=lyrics.folder or str(Path.home()/"Music"))
+        if path:
+            lyrics.folder = path
+            self.save_progress()
+            self._ui.invalidate()
+
+    def toggle_cloud_lyrics(self):
+        lyrics = self.full_player.lyrics
+        lyrics.cloud_enabled = not lyrics.cloud_enabled
+        self.save_progress()
+        self._ui.invalidate()
+
+    def align_clock(self):
+        from tkinter import simpledialog
+        import re
+        lyrics = self.full_player.lyrics
+        track = lyrics.selected()
+        if not track or not track.estimated:
+            return
+        text = simpledialog.askstring("对齐播放进度", "输入播放器此刻的分:秒，例如 01:25。仅对本曲有效。", parent=self.root)
+        if text is None:
+            return
+        match = re.fullmatch(r"(\d{1,3})[:：]([0-5]?\d)", text.strip())
+        if not match or not lyrics.synchronize(track, int(match[1])*60+int(match[2])):
+            messagebox.showwarning("未对齐", "请核对当前曲目和分秒，时间需在歌曲时长以内。", parent=self.root)
+        self._ui.invalidate()
 
     def change_header(self, fullscreen, ai_selected):
         words,ai = ((self.fullscreen_lyrics,self.fullscreen_ai) if fullscreen
@@ -921,17 +1731,34 @@ class Reader:
         selected,other = (ai,words) if ai_selected else (words,ai)
         if selected.get():
             other.set(False)
+        self.schedule_status()
         self.save_progress()
         if self.fullscreen==fullscreen and not self.music and not self.dashboard:
             self.compose()
 
     def compose(self, periodic=False):
+        if getattr(self,"copying",False) is True:
+            return
+        if self.screen_off:
+            if self.autosend and not self.parked:
+                self.frame = ScreenOutput((),True,False,0,("off",None),False)
+                self.queue_frame()
+            elif self.parked:
+                self.connection_changed("online", "小屏已息屏")
+                self.note.set("小屏已息屏，点亮屏恢复当前模式。")
+            return
+        self.parked = False
+        if self.standby:
+            if self.autosend and not (periodic and self.future is not None):
+                self.frame=ScreenOutput((),True,self.theme_flip.get(),0,self.standby_source(),False,standby=True)
+                self.queue_frame()
+            return
         if not self.fullscreen and not self.path:
             return
         if periodic and self.future is not None:
             return
         now = time.monotonic()
-        visible = self.root.state() not in ("iconic", "withdrawn") and not getattr(getattr(self,"ui",None),"view",None)
+        visible = self.root.state() not in ("iconic", "withdrawn") and not getattr(getattr(self,"_ui",None),"view",None)
         preview = visible and (not periodic or (now>=self.preview_due and not self.economical))
         values = (tuple(self.lines), int(self.size.get()), self.palette.get(), self.side.get())
         frame = int(now * theme_panel.FPS)
@@ -942,12 +1769,14 @@ class Reader:
             source = ("music", None)
         lyrics = self.fullscreen_lyrics if self.fullscreen else self.reading_lyrics
         ai_pair = self.watch.compact() if self.ai_visible() else None
+        style=getattr(self,"style",rt.DEFAULT)
+        progress=None if self.fullscreen else self.progress_value
         self.frame = ScreenOutput(values,self.fullscreen,self.output_flip(),frame,source,preview,
-                                  bool(lyrics.get() and not ai_pair),ai_pair=ai_pair,delta=self.delta.get())
+                                  bool(lyrics.get() and not ai_pair),ai_pair=ai_pair,delta=self.delta.get(),style=style,progress=progress)
         if self.autosend:
             self.queue_frame()
         elif preview and not self.fullscreen:
-            self.draw_preview(render(*values, self.dial_shown, frame))
+            self.draw_preview(render(*values, self.dial_shown, frame,style=style,progress=progress))
 
     def toggle_output(self):
         if self.autosend:
@@ -983,7 +1812,7 @@ class Reader:
         self.refresh_interval=125
         if getattr(self,"refresh_job",None) is not None:
             self.root.after_cancel(self.refresh_job)
-            self.refresh_job=self.root.after(125,self.refresh_theme)
+            self.refresh_job=None if self.screen_off else self.root.after(125,self.refresh_theme)
         self.start_hotkeys()
         self.note.set(self.hotkey_error or ("正在切换到全屏主题…" if fullscreen else "正在切换到阅读模式…"))
         mode = "fullscreen" if fullscreen else "reading"
@@ -996,8 +1825,14 @@ class Reader:
         if self.screen_mode != mode:
             self.screen_mode = mode
             self.save_progress()
-        if hasattr(self,"ui"):self.ui.changed(mode)
-        self.compose()
+        if getattr(self,"_ui",None):self._ui.changed(mode)
+        self.schedule_status()
+        if fullscreen:
+            self.cached_lines = None
+        if not fullscreen and getattr(self,"page_deferred",False):
+            self.refresh()
+        else:
+            self.compose()
 
     def retry_sd(self):
         if self.closing:
@@ -1005,10 +1840,12 @@ class Reader:
         if self.future is not None:
             self.reset_requested = True
             return
+        self.parked = False
         self.executor.submit(self.reset_device)
         self.select_screen_mode(self.fullscreen or not self.path, music=self.music, dashboard=self.dashboard)
 
     def reset_device(self):
+        self.applied_light = None
         self.player.retry()
         self.stop_audio()
         self.full_player.reset()
@@ -1146,7 +1983,7 @@ class Reader:
             self.full_player.layers.clear()
             reading_page.cache_clear()
             self.player.suspend()
-            theme_panel.animation.cache_clear()
+            theme_panel.clear_background()
             theme_panel.label_mask.cache_clear()
             theme_panel.font.cache_clear()
         if frame.source[0]=="ai":
@@ -1239,6 +2076,24 @@ class Reader:
         return Playback("黑胶唱片 · "+label,image if frame.preview else None,125)
 
     def send_current_frame(self, frame):
+        if frame.source and frame.source[0] in ("sd","loop"):
+            if self.full_player.key != (frame.source,frame.flip):
+                self.stop_audio()
+                self.static_key = None
+                self.full_player.lyrics.disable()
+                if self.sensors is not None:
+                    self.sensors.close()
+                    self.sensors = None
+                reading_page.cache_clear()
+                theme_panel.clear_background()
+                theme_panel.font.cache_clear()
+                theme_panel.label_mask.cache_clear()
+                theme_panel.lyric_mask.cache_clear()
+                theme_panel.prefix_width.cache_clear()
+            # present() still checks playback, handles SD failures and pumps USB fallback.
+            result = self.full_player.present(frame.source,frame.flip,None,0)
+            self.took_screen = True
+            return result
         self.low_priority_render()
         if frame.source and frame.source[0] in ("music","ai"):
             return self.special_screen(frame)
@@ -1247,56 +2102,52 @@ class Reader:
         if not frame.lyrics or (frame.source and frame.source[0] != "builtin"):
             self.full_player.lyrics.disable()
         delta=(APP_DIR,frame.delta) if frame.delta and not self.economical else None
-        if frame.source and frame.source[0] in ("sd","loop"):
-            self.full_player.layers.clear()
-            if self.sensors is not None:
-                self.sensors.close()
-                self.sensors = None
-        else:
-            if self.sensors is None:
-                self.sensors = Sensors(theme_panel.CpuLoad())
-            self.dial_shown = self.sensors.sample(full=frame.fullscreen)
+        if self.sensors is None:
+            self.sensors = Sensors(theme_panel.CpuLoad())
+        self.dial_shown = self.sensors.sample(full=frame.fullscreen)
         metrics = self.dial_shown
         if frame.fullscreen:
             if self.full_player.key is None:
                 reading_page.cache_clear()
             result = self.full_player.present(frame.source, frame.flip, metrics, frame.animation, frame.preview, frame.lyrics, frame.notice,frame.ai_pair,delta)
-            if frame.ai_pair and frame.source[0] not in ("sd","loop"):
+            if frame.ai_pair:
                 result.status += " · AI 状态"
             elif self.full_player.caption:
-                result.status += " · 洛雪歌词"
+                result.status += " · "+self.full_player.lyrics.source()+"歌词"
         else:
             if self.full_player.key is not None:
                 self.full_player.reset()
             side = frame.values[3]
             asset = sd_theme.native_clip(sd_theme.READ_RIGHT if side == "右侧" else sd_theme.READ_LEFT, frame.flip)
             caption = self.full_player.lyrics.current() if frame.lyrics else frame.ai_pair
-            key = frame.values, reading_metrics(metrics, caption), caption, frame.notice
+            options=dict(style=frame.style,progress=frame.progress)
+            book=(*frame.values,frame.style,frame.progress)
+            key = book, reading_metrics(metrics, caption), caption, frame.notice
 
             def overlay():
                 def original():
                     return encode_overlay(render(*frame.values, metrics, None, overlay=True,
-                                                 lyrics=caption, notice=frame.notice), frame.flip)
+                                                 lyrics=caption, notice=frame.notice,**options), frame.flip)
                 data = self.full_player.layers.encode(metrics, frame.flip, caption, frame.notice,
-                                                      original, frame.values, reading_page)
+                                                      original, book, reading_page, static_caption=bool(frame.ai_pair))
                 if not frame.preview:
                     reading_page.cache_clear()
                 return data
 
             native = self.player.present(asset, key, overlay, fps=32,delta=delta)
             if native:
-                image = render(*frame.values, metrics, 0, lyrics=caption, notice=frame.notice) if frame.preview else None
+                image = render(*frame.values, metrics, 0, lyrics=caption, notice=frame.notice,**options) if frame.preview else None
                 result = Playback(native[0], image, native[1])
             else:
                 self.player.suspend()
-                image = render(*frame.values, metrics, frame.animation, lyrics=caption, notice=frame.notice)
+                image = render(*frame.values, metrics, frame.animation, lyrics=caption, notice=frame.notice,**options)
                 display_image(encode_png(image, frame.flip))
                 result = Playback("电脑本地动画", image if frame.preview else None, 167)
             if frame.ai_pair:
                 result.status += " · AI 状态"
             elif caption:
                 result.interval = min(result.interval, 125)
-                result.status += " · 洛雪歌词"
+                result.status += " · "+self.full_player.lyrics.source()+"歌词"
         self.took_screen = True
         return result
 
@@ -1308,9 +2159,48 @@ class Reader:
             self.root.after_cancel(self.send_job)
             self.check_send()
 
+    def apply_light(self, level):
+        # Only called on the single display executor or after it has stopped.
+        if level != self.applied_light:
+            set_brightness(level)
+            self.applied_light = level
+
+    def park_display(self):
+        # Even if the panel was playing a previous session's loop, stop decoding.
+        try:
+            self.full_player.lyrics.disable()
+            self.stop_audio()
+            self.player.retry()
+            self.full_player.reset()
+            self.static_key = None
+            if self.sensors is not None:
+                self.sensors.close()
+                self.sensors = None
+            reading_page.cache_clear()
+            for cached in (theme_panel.animation,theme_panel.preview_art,theme_panel.label_mask,theme_panel.font,
+                           theme_panel.lyric_mask,theme_panel.prefix_width):
+                cached.cache_clear()
+            self.apply_light(0)
+            sd_theme.stop()
+            sd_theme.request(123,status=None)
+            display_image(blank_frame(255))
+            self.took_screen = True
+        finally:
+            close_session()
+        return Playback("小屏已息屏", interval=1000)
+
+    def send_display(self, frame, level):
+        if frame.source == ("off",None):
+            return self.park_display()
+        # Publish the fresh foreground before waking a previously dark panel.
+        result = self.send_current_frame(frame)
+        self.apply_light(level)
+        return result
+
     def start_send(self):
         frame, self.pending = self.pending, None
-        self.future = self.executor.submit(self.send_current_frame, frame)
+        level = self.full_light if frame.fullscreen else self.reading_light
+        self.future = self.executor.submit(self.send_display, frame, level)
         self.send_job = self.root.after(10 if self.music else 32, self.check_send)
 
     def check_send(self):
@@ -1328,15 +2218,19 @@ class Reader:
             self.retry_sd()
             return
         result = output.result() if error is None else None
-        if (result is not None and result.preview is not None and self.pending is None
-                and self.root.state() not in ("iconic", "withdrawn")):
-            self.draw_preview(result.preview)
+        if result is not None and result.preview is not None:
+            if self.root.state() in ("iconic", "withdrawn"):
+                # A render already in flight may finish after the Unmap event.
+                theme_panel.preview_art.cache_clear()
+                reading_page.cache_clear()
+            elif self.pending is None:
+                self.draw_preview(result.preview)
         if self.autosend and error:
             self.autosend = False
             self.executor.submit(self.reset_device)
             self.full_player.lyrics.disable()
             self.pending = None
-            self.ui.connected("offline")
+            self.connection_changed("offline")
             self.note.set(str(error))
             recoverable=isinstance(error,DeviceUnavailable) or (
                 isinstance(error,OSError) and not isinstance(error,FileNotFoundError) and self.retries<2)
@@ -1345,18 +2239,41 @@ class Reader:
                 delay=min(8000,400*2**min(self.retries-1,5))
                 self.reconnect_job=self.root.after(delay,self.reconnect)
         elif self.autosend:
-            self.ui.connected("online",result.status)
+            self.connection_changed("online",result.status)
             self.retries = 0
             self.absent_since=None
+            if (self.pending is None and max(result.interval, self.refresh_interval) >= 5000
+                    and self.refresh_interval != result.interval and self.refresh_job is not None):
+                self.root.after_cancel(self.refresh_job)
+                self.refresh_job = self.root.after(result.interval,self.refresh_theme)
             self.refresh_interval = result.interval
             if self.economical and result.interval==125 and not self.music:
                 self.refresh_interval=200
             if self.pending is not None:
                 self.start_send()
+            elif self.screen_off is True:
+                self.parked = True
+                if self._ui is not None and not self.standby:
+                    self._ui.invalidate()
+                self.note.set("小屏已息屏，点亮屏恢复当前模式。")
+            elif self.standby:
+                status = "锁屏待机 · "+result.status
+                if self.note.get() != status:
+                    self.note.set(status)
             elif self.dashboard:
                 self.note.set("AI 任务监控中心 · Codex / agy · End 返回上一模式")
             elif self.music:
-                self.note.set(self.hotkey_error or result.status + "。End 返回上一模式。")
+                lyrics = self.full_player.lyrics
+                track = lyrics.selected()
+                info = (lyrics.source(), bool(track and track.estimated), bool(track and track.manual),
+                        bool(track and track.lines))
+                if info != self.music_info:
+                    self.music_info = info
+                    if self._ui is not None and not self._ui.view:
+                        self._ui.invalidate()
+                note = self.hotkey_error or result.status + "。End 返回上一模式。"
+                if self.note.get() != note:
+                    self.note.set(note)
                 if not self.video_failed and result.interval==20:
                     self.compose(periodic=True)
             elif self.fullscreen:
@@ -1368,11 +2285,39 @@ class Reader:
                 if self.note.get() != status:
                     self.note.set(status)
 
+    def prune_cache(self):
+        from cache_policy import prune
+        self.cleanup_job = self.root.after(6*3600*1000, self.prune_cache)
+        self.monitor_pool.submit(prune, APP_DIR/".theme-cache", BOOK_CACHE,
+                                 getattr(self,"text_path",None), self.full_player.asset)
+
+    def schedule_save(self):
+        # Two seconds of quiet, with a bounded interval during continuous turns.
+        if self.dirty_since is None:
+            self.dirty_since = time.monotonic()
+        if self.save_job is not None:
+            self.root.after_cancel(self.save_job)
+        delay = min(2000,max(1,int(1000*(15-time.monotonic()+self.dirty_since))))
+        self.save_job = self.root.after(delay,self.save_progress)
+
     def save_progress(self):
+        if self.save_job is not None:
+            self.root.after_cancel(self.save_job)
+            self.save_job = None
+        self.dirty_since = None
         self.state["_preferences"] = {
+            "layout":self.style.save(),"chapter_bar":self.progress_mode.get()!="隐藏",
+            "progress_mode":self.progress_mode.get(),
+            "reading_brightness":self.reading_light, "full_brightness":self.full_light,
+            "lock_off":self.lock_off, "exit_off":self.exit_off,
+            "lock_animation":self.lock_animation.get(),
+            "lock_scene":self.lock_scene.get(),
             "ai_alerts": self.alerts.get(), "encoder": self.backend,"delta":self.delta.get(),
             "before_music": "reading" if self.before_music else "fullscreen",
             "reading_ai": self.reading_ai.get(), "fullscreen_ai": self.fullscreen_ai.get(),
+            "lyric_delays_ms": self.full_player.lyrics.offsets,
+            "lyric_folder": self.full_player.lyrics.folder,
+            "cloud_song_lyrics": self.full_player.lyrics.cloud_enabled,
             "reading_lyrics": self.reading_lyrics.get(),
             "fullscreen_lyrics": self.fullscreen_lyrics.get(),
             "side": self.side.get(), "palette": self.palette.get(), "hotkeys_v2": self.hotkey_pair,
@@ -1381,13 +2326,12 @@ class Reader:
             "theme_flip": self.theme_flip.get(), "reading_flip": self.flip.get(),
         }
         try:
-            temporary = STATE.with_suffix(".tmp")
-            temporary.write_text(json.dumps(self.state, ensure_ascii=False), encoding="utf-8")
-            temporary.replace(STATE)
+            write_state(self.state)
         except OSError as error:
             messagebox.showwarning("阅读进度未保存", str(error))
 
     def show_window(self):
+        self.ensure_ui()
         if self.tray_search:
             self.tray_search.cancel()
         self.desktop.set_chapter_key(False)
@@ -1407,21 +2351,22 @@ class Reader:
             self.root.withdraw()
         else:
             self.root.iconify()
-        self.ui.release()
+        if self._ui is not None:self._ui.release()
         self.thumb = self.image = None
         reading_page.cache_clear()
-        theme_panel.animation.cache_clear()
+        theme_panel.clear_background()
 
     def close(self):
         if self.closing:
             return
         self.closing = True
+        self.import_stop.set()
         self.autosend = False
         self.cancel_hotkey_retry()
         if self.tray_search:
             self.tray_search.cancel()
         self.desktop.close()
-        for job in (self.resume_job,self.reconnect_job,self.refresh_job):
+        for job in (self.resume_job,self.reconnect_job,self.refresh_job,self.status_job,self.cleanup_job,self.light_job):
             if job is not None:
                 self.root.after_cancel(job)
         self.chapter_cancel.set()
@@ -1434,12 +2379,24 @@ class Reader:
         self.executor.shutdown(wait=True)
         if self.sensors:
             self.sensors.close()
+            self.sensors = None
         try:
             if self.took_screen:
-                source = self.theme_source() or ("builtin", None)
-                self.full_player.leave_playing(source, self.theme_flip.get(), self.dial_shown)
+                if self.exit_off:
+                    if not self.parked:
+                        self.park_display()
+                else:
+                    asset = self.standby_source()[1] or sd_theme.native_clip(sd_theme.FULL, self.theme_flip.get())
+                    if self.player.leave_playing(asset):
+                        self.apply_light(self.full_light)
+                    else:
+                        self.park_display()
         except (OSError, ValueError):
-            pass
+            # A missing card or failed stream must not leave private content on screen.
+            try:
+                set_brightness(0)
+            except OSError:
+                pass
         finally:
             self.full_player.reset()
             self.player.retry()
@@ -1463,6 +2420,8 @@ if __name__ == "__main__":
             path = candidate or reader.previous_book()
             if path:
                 try:
+                    if candidate:
+                        path=bookshelf.library_copy(BOOK_CACHE,path)
                     reader.open_book(path, start_display=False)
                 except (OSError,ValueError) as exc:
                     if not tray_start:messagebox.showerror("无法打开小说",str(exc))

@@ -1,6 +1,5 @@
-"""Read only the local LX Music Open API. All timing in seconds."""
+"""Shared timed lyrics for LX Music and Windows music sessions. Timings in seconds."""
 from bisect import bisect_right
-from http.client import HTTPConnection, HTTPException
 import json
 import math
 import re
@@ -85,6 +84,8 @@ class Track:
         self.translation = []
         self.cover = self.album = ""
         self.enhanced = False
+        self.source = "洛雪音乐"
+        self.estimated = self.manual = False
         self.pos = self.duration = 0.
         self.rate = 1.
         self.seek_until = 0.
@@ -157,17 +158,27 @@ class Track:
                 translated = match[1]
         return self.cover,self.album,translated,prev,phase
 
-    def view(self):
+    def view(self, delay=0.):
         pos = self.position(time.monotonic())
-        words = caption(self.lines, pos, self.duration) if self.lines else None
+        words = caption(self.lines, pos-delay, self.duration) if self.lines else None
         if not self.lines and self.line:
             words = self.line, "", len(self.line)
         return self.status, self.name, self.singer, pos, self.duration, words
 
 
+def HTTPConnection(*args, **kwargs):
+    # Avoid loading the networking stack in monitoring and reading modes.
+    from http.client import HTTPConnection as connect
+    return connect(*args, **kwargs)
+
+
 class Lyrics:
     def __init__(self):
         self.worker = self.sock = self.track = None
+        self.media_worker = self.external = None
+        self.offsets = {}
+        self.folder = ""
+        self.cloud_enabled = False
         self.stop = threading.Event()
         self.enabled = False
         self.with_art = False
@@ -175,6 +186,11 @@ class Lyrics:
     def disable(self):
         self.enabled = False
         self.with_art = False
+        self.external = None
+        self.restart_lx(False)
+
+    def restart_lx(self, with_art):
+        self.with_art = with_art
         self.track = None
         sock, self.sock = self.sock, None
         if sock:
@@ -183,29 +199,72 @@ class Lyrics:
             except OSError:
                 pass
 
-    def view(self):
+    def configure(self, settings):
+        values = settings.get("lyric_delays_ms")
+        if isinstance(values, dict):
+            self.offsets = {k:v for k,v in values.items() if isinstance(k,str)
+                            and len(k)<=40 and type(v) is int and -10000<=v<=10000}
+        folder = settings.get("lyric_folder")
+        self.folder = folder if isinstance(folder,str) else ""
+        self.cloud_enabled = settings.get("cloud_song_lyrics") is True
+
+    def selected(self):
+        local, other = self.track, self.external
+        if local and local.status == "playing":
+            return local
+        if other and (other.status == "playing" or not local or local.status != "paused"):
+            return other
+        return local
+
+    def source(self):
+        track = self.selected()
+        return track.source if track else "通用"
+
+    def offset(self, source):
+        return self.offsets.get(source, self.offsets.get("通用", 0))
+
+    def adjust(self, source, delta):
+        value = self.offset(source) + delta if delta else 0
+        self.offsets[source] = max(-10000, min(10000, value))
+
+    def synchronize(self, track, position):
+        if (track is not self.selected() or not track or not track.estimated or
+                not 0 <= position <= (track.duration or 86400)):
+            return False
+        track.manual = True
+        track.update("progress", position)
+        return True
+
+    def snapshot(self):
         self.enabled = True
         if self.worker is None or not self.worker.is_alive():
             self.worker = threading.Thread(target=self.subscribe, daemon=True)
             self.worker.start()
-        track = self.track
-        return track.view() if track else ("", "", "", 0, 0, None)
+        if self.media_worker is None or not self.media_worker.is_alive():
+            from player_sessions import watch
+            self.media_worker = threading.Thread(target=watch, args=(self,), daemon=True, name="MusicSession")
+            self.media_worker.start()
+        track = self.selected()
+        delay = self.offset(track.source)/1000 if track else 0
+        return track, delay, track.view(delay) if track else ("", "", "", 0, 0, None)
+
+    def view(self):
+        return self.snapshot()[2]
 
     def music(self):
         if not self.with_art:
-            self.disable()
-            self.with_art=True
-        view = self.view()
-        track = self.track
-        return view, track.details(view[3]) if track and view[1]==track.name else None
+            self.restart_lx(True)
+        track, delay, view = self.snapshot()
+        return view, track.details(view[3]-delay) if track and view[1]==track.name else None
 
     def current(self):
         if self.with_art:
-            self.disable()
+            self.restart_lx(False)
         view = self.view()
         return view[-1] if view[0] == "playing" else None
 
     def subscribe(self):
+        from http.client import HTTPException
         delay = 1
         while self.enabled and not self.stop.is_set():
             conn = HTTPConnection("127.0.0.1", 23330, timeout=2)
@@ -234,4 +293,4 @@ class Lyrics:
                 if fields != (FIELDS if self.with_art else FIELDS.partition(",tlyric")[0]):
                     continue
                 self.stop.wait(delay)
-                delay = min(10, 2*delay)
+                delay = min(4, 2*delay)

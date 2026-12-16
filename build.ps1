@@ -11,7 +11,9 @@ $env:TEMP = $tmp
 $env:TMP = $tmp
 $env:PYINSTALLER_CONFIG_DIR = Join-Path $build "cache"
 
-$arguments = @("-m", "PyInstaller", "--noconfirm", "--onedir", "--windowed",
+& (Join-Path $root "src\build_media.cmd") $build
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+$arguments = @("-m", "PyInstaller", "--add-binary", ((Join-Path $build "turzx_media.dll") + ":."), "--noconfirm", "--onedir", "--windowed",
     "--name", "TurzxReader", "--icon", (Join-Path $assets "reader.ico"),
     "--distpath", $dist, "--workpath", $build, "--specpath", $build,
     "--exclude-module", "numpy", "--exclude-module", "matplotlib")
