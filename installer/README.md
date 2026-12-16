@@ -1,5 +1,7 @@
 # 制作 Windows x64 安装程序
 
+保留仓库根目录的 `standby/`，安装脚本会直接从该目录打包两个方向的海洋馆动画及素材授权。媒体组件需要 Visual Studio C++ x64 构建工具和 Windows SDK。
+
 在干净的仓库根目录运行 `build.ps1`，将输出留在 `dist/TurzxReader`，不要把运行过的程序目录用作打包源。安装脚本使用 Inno Setup 6.6.1，按当前用户安装，不更改系统驱动。
 
 1. 安装或便携解包 [Inno Setup 6.6.1](https://github.com/jrsoftware/issrc/releases/tag/is-6_6_1)。

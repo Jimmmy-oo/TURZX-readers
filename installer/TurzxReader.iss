@@ -1,4 +1,4 @@
-﻿#define Version "0.2.0"
+﻿#define Version "0.3.0"
 #ifndef Stage
   #error Define Stage with the absolute path of the prepared release
 #endif
@@ -40,7 +40,7 @@ Name: "zhCN"; MessagesFile: "{#Stage}\cn.isl"
 
 [Messages]
 SelectTasksDesc=选择需要的功能
-SelectTasksLabel2=已包含默认动态主题、视频组件和运行库。连接 8.8 英寸 USB 小屏后，程序会检测 Windows 自带的 WinUSB 驱动。
+SelectTasksLabel2=已包含动态主题、海洋馆待机动画、视频组件和运行库。连接 8.8 英寸 USB 小屏后，程序会检测 Windows 自带的 WinUSB 驱动。
 ButtonNext=下一步(&N) >
 SetupAppRunningError=请先在系统托盘中右键单击图显阅读器，选择“退出阅读器”，然后重试。
 UninstallAppRunningError=请先从系统托盘退出图显阅读器，然后重试卸载。
@@ -53,6 +53,9 @@ Name: "startup"; Description: "登录 Windows 后自动在托盘运行"; GroupDe
 [Files]
 Source: "{#Stage}\dist\TurzxReader\TurzxReader.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\dist\TurzxReader\_internal\*"; DestDir: "{app}\_internal"; Flags: ignoreversion recursesubdirs
+Source: "{#Stage}\standby\ocean-normal.h264"; DestDir: "{app}\standby"; Flags: ignoreversion
+Source: "{#Stage}\standby\ocean-flip.h264"; DestDir: "{app}\standby"; Flags: ignoreversion
+Source: "{#Stage}\standby\素材授权.txt"; DestDir: "{app}\standby"; Flags: ignoreversion
 Source: "{#Stage}\vendor\bin\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#Stage}\notices\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "{#Stage}\enabled.cfg"; DestDir: "{app}"; DestName: "jx13.cfg"; Tasks: jx13; Flags: ignoreversion
