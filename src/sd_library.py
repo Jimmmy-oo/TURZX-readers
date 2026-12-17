@@ -84,6 +84,24 @@ class Catalog:
     def __init__(self, root):
         self.root = root
         self.index = root / ".theme-cache" / "sd-videos.json"
+        self.invalidate()
+
+    def invalidate(self):
+        self.snapshot = None
+        self.expires = 0
+
+    def browse(self, player, extras, epoch):
+        # A brief preview cache only. Playback and deletion verify the device.
+        snap = self.snapshot
+        if (snap is not None and self.epoch==epoch and time.monotonic()<self.expires
+                and snap.active==active_name(player) and all(name in self.names for name in extras)):
+            deadline=self.expires
+            self.invalidate()
+            if (snap.firmware,snap.storage)==(usb.panel_version(),capacity()):
+                self.snapshot = snap
+                self.expires = deadline
+                return snap
+        return self.scan(player,extras,epoch=epoch)
 
     def hints(self):
         try:
@@ -126,6 +144,7 @@ class Catalog:
         return {}
 
     def installed(self,name,size,title=None):
+        self.invalidate()
         self.remember({name:size})
         match = GENERATED.fullmatch(name)
         if title and match and match[1].startswith(("theme-","import-")):
@@ -154,7 +173,8 @@ class Catalog:
                     continue
         return known
 
-    def scan(self,player,extras=()):
+    def scan(self,player,extras=(),*,epoch=None):
+        self.invalidate()
         firmware = usb.panel_version()
         capacity()
         listed = set(sd.list_videos())
@@ -175,9 +195,14 @@ class Catalog:
         found.sort(key=lambda v: (bool(v.title),v.title.casefold()))
         space = capacity()
         self.remember({v.name:v.size for v in found if v.complete})
-        return Inventory(space,tuple(found),firmware,active)
+        self.epoch = epoch
+        self.names = {v.name for v in found}
+        self.expires = time.monotonic()+30
+        self.snapshot = Inventory(space,tuple(found),firmware,active)
+        return self.snapshot
 
     def remove(self,inventory,item,player,cancelled):
+        self.invalidate()
         if (inventory.firmware != FIRMWARE or item not in inventory.files or not item.removable
                 or len(usb.interface_paths()) != 1 or usb.panel_version() != FIRMWARE):
             raise ValueError("设备或文件未通过核验，未删除。")

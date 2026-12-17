@@ -12,6 +12,12 @@
 
 ## 直接使用仓库版（可选）
 
+**main 分支已包含 v0.3.0 发布后的更新。** 仓库版可在「设置 → 运行诊断」查看 USB 通信、重连和进程资源记录。配置保存后会同步生成 `reading-progress.bak`，主文件损坏时启动自动恢复。
+
+- 全屏仪表、阅读侧栏和黑胶歌词复用未变化区域的压缩数据，减少重复编码。设备仍接收完整前景，背景动画独立播放。
+- 预览区右上角的图钉可固定预览。最小化窗口后释放桌面预览图，恢复窗口后重新绘制，小屏继续运行。
+- 托盘、任务栏和主窗口使用统一图标。
+
 1. [下载 main 分支 ZIP](https://github.com/Jimmmy-oo/TURZX-readers/archive/refs/heads/main.zip)，解压到有写入权限的目录。保留 `TurzxReader.exe`、`_internal` 和 `standby` 的相对位置。
 2. 如需生成黑胶动画、转换视频或导入图片，将 Windows x64 版 [FFmpeg](https://ffmpeg.org/download.html) 的可执行文件放在 `tools/ffmpeg.exe`。仓库不包含该工具。
 3. 从托盘退出旧版及官方 TURZX，接好 USB 数据线，运行 `TurzxReader.exe`。使用预编译程序无需安装 Python。

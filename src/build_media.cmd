@@ -8,6 +8,8 @@ call "%tools%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 4
 pushd "%~1" || exit /b 5
 cl.exe /nologo /utf-8 /EHsc /std:c++20 /O1 /MT /LD "%~dp0turzx_media.cpp" windowsapp.lib ole32.lib user32.lib /link /OUT:turzx_media.dll /OPT:REF /OPT:ICF
+if errorlevel 1 exit /b 1
+cl.exe /nologo /utf-8 /O1 /MT "%~dp0reader_guard.cpp" /link /OUT:ReaderGuard.exe /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF
 set rc=%errorlevel%
 popd
 exit /b %rc%

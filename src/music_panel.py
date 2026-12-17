@@ -27,6 +27,12 @@ def clock(value):
     return "%02d:%02d" % divmod(int(max(0,value)),60)
 
 
+def progress_pixels(pos, duration):
+    # The overlay depends on the bar endpoint and the two displayed clocks.
+    end = 496 + round(407 * min(1, pos/duration)) if duration else 496
+    return end, clock(pos), clock(duration-pos) if duration else "--:--"
+
+
 def rgb(h,s,v):
     return tuple(round(c*255) for c in colorsys.hsv_to_rgb(h%1,s,v))
 
@@ -161,10 +167,10 @@ def render_music(view, details=None, message="", *, economical=False, foreground
     d=ImageDraw.Draw(deck)
     if not foreground:
         d.ellipse((243,233,257,247),fill="#0a1016",outline="#a2b2bc",width=2)
-    end=496+round(407*min(1,pos/duration)) if duration else 496
+    end, elapsed, remaining = progress_pixels(pos, duration)
     if end>496:d.rounded_rectangle((496,355,end,360),3,fill=accent)
     d.ellipse((end-6,351,end+6,363),fill=WHITE)
-    for x,c,ink in ((496,clock(pos),WHITE),(903,"−"+clock(duration-pos) if duration else "--:--",MUTED)):
+    for x,c,ink in ((496,elapsed,WHITE),(903,"−"+remaining if duration else remaining,MUTED)):
         glyph=stamp(c)
         d.bitmap((x-glyph.width if x==903 else x,375),glyph,fill=ink)
     if words and status in ("playing","paused"):

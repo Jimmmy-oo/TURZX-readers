@@ -1,5 +1,11 @@
 """Installation options, font fallbacks and a non-rendering setup probe."""
 from functools import lru_cache
+from pathlib import Path
+
+
+def reader_icon():
+    path = Path(__file__).with_name("reader.ico")
+    return str(path if path.is_file() else path.parent.parent / "_internal" / path.name)
 
 
 def remote_enabled(directory):

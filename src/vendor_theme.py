@@ -191,6 +191,8 @@ def readings(metrics, cpu_name):
     gpu_total = m.vram_total if m else None
     return {
         "CPULOAD": (m.cpu if m else None, "%", 100),
+        "CPUTEMP": (getattr(m,"cpu_temp",None), "°C", 100),
+        "CPUPWR": (getattr(m,"cpu_watts",None), " W", 100),
         "CPUCLOCK": (e.cpu_mhz if e else None, " MHz", 6000),
         "CPUMODEL": (cpu_name, "", 1),
         "RAMLOAD": (m.ram if m else None, "%", 100),
@@ -222,7 +224,9 @@ def calendar_value(sensor, pattern):
         if pattern == "Day_en":
             return ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[now.weekday()]
         return "星期" + "一二三四五六日"[now.weekday()]
-    formats = {"M": "%m", "MM": "%m", "d": "%d", "dd": "%d", "yyyy": "%Y",
+    if pattern == "M_en":
+        return "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[now.month-1]
+    formats = {"Y": "%Y", "D": "%d", "M": "%m", "MM": "%m", "d": "%d", "dd": "%d", "yyyy": "%Y",
                "yyyy-MM-dd": "%Y-%m-%d", "M/d": "%m/%d", "MM/dd": "%m/%d"}
     return now.strftime(formats.get(pattern, "%Y-%m-%d"))
 
@@ -239,9 +243,12 @@ class Layer:
     xy: tuple
     settings: dict
     image: Image.Image | None = None
+    key: str = ""
+    hidden: bool = False
 
 
 class Theme:
+    summary_offset = (0,0,False)
     def __init__(self, path):
         with path.open("rb") as stream:
             raw = stream.read(THEME_LIMIT + 1)
@@ -272,7 +279,8 @@ class Theme:
         self.chart_second = None
         self.poster = None
         has_background = False
-        for item in objects:
+        decorations = []
+        for index, item in enumerate(objects):
             if not isinstance(item, dict) or field(item, "hide"):
                 continue
             kind = field(item, "TypeName")
@@ -288,12 +296,16 @@ class Theme:
                 continue
             if kind == "Image" and self.media is None:
                 if picture is not None:
+                    if picture.width < self.size[0] or picture.height < self.size[1]:
+                        decorations.append(Layer(kind,(x,y),{},picture,str(index)))
+                        continue
                     self.background.alpha_composite(picture, (x, y))
                     has_background = True
                 continue
             cfg = {k: v for k, v in item.items() if not any(tag in k for tag in
                    ("bitmap", "Bitmap", "AcceptDataList", "crop"))}
-            self.layers.append(Layer(kind, (x, y), cfg, picture))
+            self.layers.append(Layer(kind, (x, y), cfg, picture, str(index)))
+        self.layers[:0] = decorations
         if not has_background:
             self.poster = bitmap(field(root, "themePic"))
             if self.media is None and self.poster is not None and not self.layers:
@@ -304,6 +316,23 @@ class Theme:
             len(self.layers),
         )
         self.has_live_layers = self.foreground_start < len(self.layers)
+
+    def apply_layout(self, edits):
+        # Always start from a freshly parsed theme. Rotate deltas back into its
+        # authored coordinates before the normal landscape and wire transforms.
+        self.summary_offset = edits.get("summary", (0,0,False))
+        baked = []
+        for i, layer in enumerate(self.layers):
+            if layer.key not in edits:
+                continue
+            dx, dy, layer.hidden = edits[layer.key]
+            if self.size == PORTRAIT:
+                dx, dy = dy, -dx
+            layer.xy = layer.xy[0]+dx, layer.xy[1]+dy
+            if i < self.foreground_start:
+                baked.append((layer.key, dx, dy, layer.hidden))
+        if baked:
+            self.signature = sha256((self.signature+repr(baked)).encode()).hexdigest()
 
     def landscape(self, image):
         if self.size == PORTRAIT:
@@ -333,22 +362,30 @@ class Theme:
         self.chart_second = second
         image = self.landscape(image)
         if not self.has_live_layers:
-            draw = ImageDraw.Draw(image)
-            face = typeface("", 24, False)
-            labels = []
-            for label, key in (("CPU", "CPULOAD"), ("内存", "RAMLOAD"),
-                               ("GPU", "GPULOAD"), ("显卡温度", "GPUTEMP")):
-                value, unit, _ = values[key]
-                labels.append(f"{label}  {value}{unit}" if value is not None else f"{label}  —")
-            text = "    ".join(labels)
-            right, bottom = LANDSCAPE[0] - 24, LANDSCAPE[1] - 20
-            width = round(draw.textlength(text, font=face))
-            draw.rounded_rectangle((right - width - 30, bottom - 41, right, bottom),
-                                   radius=6, fill=(13, 23, 38, 230))
-            draw.text((right - 15, bottom - 9), text, anchor="rb", font=face, fill="#d4ecff")
+            self.draw_summary(image,values)
         return image
 
+    def draw_summary(self,image,values):
+        dx,dy,hidden = self.summary_offset
+        if hidden:
+            return
+        draw = ImageDraw.Draw(image)
+        face = typeface("",24,False)
+        labels = []
+        for label,key in (("CPU","CPULOAD"),("内存","RAMLOAD"),
+                          ("GPU","GPULOAD"),("显卡温度","GPUTEMP")):
+            value,unit,_ = values[key]
+            labels.append(f"{label}  {value}{unit}" if value is not None else f"{label}  —")
+        text = "    ".join(labels)
+        right,bottom = LANDSCAPE[0]-24+dx,LANDSCAPE[1]-20+dy
+        width = round(draw.textlength(text,font=face))
+        draw.rounded_rectangle((right-width-30,bottom-41,right,bottom),
+                               radius=6,fill=(13,23,38,230))
+        draw.text((right-15,bottom-9),text,anchor="rb",font=face,fill="#d4ecff")
+
     def draw_layer(self, image, draw, layer, values, second):
+        if layer.hidden:
+            return
         kind, (x, y), cfg = layer.kind, layer.xy, layer.settings
         if kind == "Image":
             if layer.image:
@@ -363,8 +400,12 @@ class Theme:
         value, suffix, maximum = values.get(sensor, (None, "", 1))
         if sensor in ("DATE", "DAY"):
             value = calendar_value(sensor, subname)
-        if sensor == "GPUTEMP" and value is not None and field(cfg, "fahrenheit"):
+        if sensor == "TIME" and subname == "h:m" and isinstance(value,str):
+            value = ":".join(value.split(":")[:2])
+        if sensor in ("CPUTEMP","GPUTEMP") and value is not None and field(cfg, "fahrenheit"):
             value, suffix = round(value * 1.8 + 32), "°F"
+        elif sensor=="CPUTEMP" and value is not None:
+            value=round(value)
         rate = max(0, min(1, value / maximum)) if isinstance(value, (float, int)) and maximum else 0
         if kind in ("Text", "Data"):
             style = field(cfg, "fontConfig")
@@ -462,6 +503,8 @@ def cache_video(root, theme, flip):
     folder.mkdir(exist_ok=True)
     asset = folder / f"theme-{digest.hexdigest()[:20]}.h264"
     if asset.is_file() and 0 < asset.stat().st_size < 24_000_000:
+        from cache_policy import touch
+        touch(asset)
         return asset
     argv = ffmpeg_prefix(find_ffmpeg(root))
     decoration = theme.decoration()

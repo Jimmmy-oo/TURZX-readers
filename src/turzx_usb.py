@@ -9,6 +9,8 @@ from ctypes import wintypes as W
 from datetime import datetime
 from functools import lru_cache
 from threading import Lock
+from time import perf_counter_ns
+from reader_health import Transfers
 import struct
 import uuid
 
@@ -268,15 +270,22 @@ def close_session():
             _session = None
 
 
+transfers = Transfers()
+
+
 def _transfer(command, payload=b"", expect_reply=True, arguments=None, raw_reply=False):
     global _session
     packet = make_packet(command, payload, arguments)
     with _session_lock:
+        started = perf_counter_ns()
         try:
             if _session is None:
                 _session = UsbSession()
-            return _session.exchange(command, packet, expect_reply, raw_reply)
+            reply = _session.exchange(command, packet, expect_reply, raw_reply)
+            transfers.record(perf_counter_ns() - started)
+            return reply
         except OSError as error:
+            transfers.failure(command, error)
             if _session is not None:
                 _session.close()
                 _session = None

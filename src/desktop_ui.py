@@ -17,6 +17,27 @@ VIDEO = (("loop","唱片循环硬解"),("loop-qsv","循环 · Intel QSV"),("loop
 DELTA = (("","分层硬解"),("x264","帧间差分 · 软件编码"),("qsv","帧间差分 · Intel QSV"),("nvenc","帧间差分 · NVIDIA NVENC"))
 ENC = ("自动编码","UTF-8","GB18030","UTF-16")
 W,H=940,740
+PREVIEW_Y, PREVIEW_H = 64, W//4
+PIN_X, PIN_Y, PIN_SIZE = W-46, PREVIEW_Y+7, 28
+FOOTER_H = 56
+# Rows in each settings card. The inline book/chapter strip stays at y=392.
+CONTROL_ROWS = {"fullscreen": (3,2), "reading": (2,3), "music": (3,4), "ai": (2,3)}
+
+
+def control_layout(mode, available):
+    """Fit the rows to the window, then scroll only beyond their minimum height."""
+    top = 479 if mode=="reading" else 393
+    rows = CONTROL_ROWS[mode]
+    gap, footer = 14, 62
+    room = available - top - (len(rows)-1)*gap - footer
+    pitch = max(54,min(72,room//sum(rows)))
+    cards = []
+    for count in rows:
+        cards.append((top,pitch*count,count))
+        top += count*pitch + gap
+    return top-gap+footer, cards
+
+
 FAMILY="Microsoft YaHei UI"
 
 @lru_cache(maxsize=26)
@@ -44,14 +65,17 @@ def filtered(options,query):
 
 class Painter:
     """Static vector artwork. Rebuilt on edits and resizing, never per video frame."""
-    def __init__(self,w=W,h=H):
-        self.im=Image.new("RGB",(w*2,h*2),BG)
+    def __init__(self,w=W,h=H,transparent=False,top=0):
+        self.top=top
+        self.im=Image.new("RGBA" if transparent else "RGB",(w*2,h*2),0 if transparent else BG)
         self.d=ImageDraw.Draw(self.im)
 
     def box(self,x,y,w,h,r,color,edge=None):
+        y-=self.top
         self.d.rounded_rectangle(tuple(round(a*2) for a in (x,y,x+w,y+h)),
                                   round(2*r),fill=color,outline=edge,width=2)
     def rule(self,x,y,end):
+        y-=self.top
         self.d.line((x*2,y*2,end*2,y*2),fill=HAIR,width=2)
 
     def txt(self,x,y,s,n=15,c=INK,b=False,anchor="l",limit=None):
@@ -62,9 +86,10 @@ class Painter:
             while s and f.getlength(s+"…")>limit*2:
                 s=s[:-1]
             s+="…"
-        self.d.text((x*2,y*2-1),s,fill=c,font=f,anchor=anchor+"m")
+        self.d.text((x*2,(y-self.top)*2-1),s,fill=c,font=f,anchor=anchor+"m")
 
     def icon(self,k,x,y,size=22,c=BLUE):
+        y-=self.top
         sc=size/12
         def pt(a,b):
             return (round(x*2+(a-12)*sc),round(y*2+(b-12)*sc))
@@ -106,6 +131,9 @@ class Painter:
         elif k=="open":
             line((2,18),(2,5),(9,5),(11,8),(20,8),(20,11))
             line((2,19),(5,11),(22,11),(19,19),(2,19))
+        elif k=="pin":
+            line((7,3),(17,3),(16,11),(20,15),(4,15),(8,11),(7,3))
+            line((12,15),(12,22))
         elif k=="share":
             line((7,9),(4,9),(4,21),(20,21),(20,9),(17,9))
             line((12,14),(12,2));line((7.5,6.5),(12,2),(16.5,6.5))
@@ -129,8 +157,8 @@ class Painter:
             dot(12,12,10);dot(12,12,3);self.d.arc((*pt(5,5),*pt(19,19)),189,264,fill=c,width=width)
         elif k=="alert":
             line((2,12),(6,12),(9,4),(14,20),(17,12),(22,12))
-        elif k in ("right","prev","next","down"):
-            line(*{"right":((9,5),(16,12),(9,19)),"prev":((18,15),(12,9),(6,15)),
+        elif k in ("left","right","prev","next","down"):
+            line(*{"left":((15,5),(8,12),(15,19)),"right":((9,5),(16,12),(9,19)),"prev":((18,15),(12,9),(6,15)),
                    "next":((6,9),(12,15),(18,9)),"down":((6,9),(12,15),(18,9))}[k])
         elif k=="device":rect(1,6,23,18,3);line((6,12),(9,12),(11,9),(14,15),(16,12),(19,12))
         elif k=="search":
@@ -164,15 +192,46 @@ class Painter:
     def photo(self,size):
         return ImageTk.PhotoImage(self.im.resize(size,Image.Resampling.LANCZOS))
 
+def work_area(root,x,y,w,h):
+    """Nearest monitor, excluding the taskbar. Also handles a removed monitor."""
+    if os.name=="nt":
+        import ctypes as c
+        from ctypes import wintypes as wt
+        class Info(c.Structure):
+            _fields_=[("size",wt.DWORD),("monitor",wt.RECT),("work",wt.RECT),("flags",wt.DWORD)]
+        api=c.windll.user32
+        rect=wt.RECT(x,y,x+w,y+h)
+        api.MonitorFromRect.restype=wt.HANDLE
+        handle=api.MonitorFromRect(c.byref(rect),2)
+        info=Info(c.sizeof(Info))
+        if handle and api.GetMonitorInfoW(wt.HANDLE(handle),c.byref(info)):
+            a=info.work
+            return a.left,a.top,a.right,a.bottom
+    return 0,0,root.winfo_screenwidth(),root.winfo_screenheight()
+
+
+def fit_window(bounds,area,minimum,margin):
+    x,y,w,h=bounds
+    l,t,r,b=area
+    w=min(max(w,minimum[0]),max(1,r-l-margin//3))
+    h=min(max(h,minimum[1]),max(1,b-t-margin))
+    return max(l,min(x,r-w-margin//3)),max(t,min(y,b-h-margin)),w,h
+
+
 def sheet(root,title,w,h):
     win=tk.Toplevel(root,bg=BG)
     win.withdraw()
     win.transient(root)
     win.title(title)
     win.resizable(False,False)
+    win.factor=min(2.,max(1.,root.winfo_fpixels("1i")/96),
+                   (root.winfo_screenheight()-95)/h,(root.winfo_screenwidth()-40)/w)
+    win.px=lambda n:round(n*win.factor)
+    w,h=win.px(w),win.px(h)
     x=root.winfo_rootx()+(root.winfo_width()-w)//2
     y=root.winfo_rooty()+(root.winfo_height()-h)//2
-    win.geometry(f"{w}x{h}+{max(0,x)}+{max(0,y)}")
+    x,y,w,h=fit_window((x,y,w,h),work_area(root,x,y,w,h),(1,1),win.px(50))
+    win.geometry(f"{w}x{h}+{x}+{y}")
     win.bind("<Escape>",lambda e:win.destroy())
     win.deiconify()
     win.grab_set()
@@ -185,19 +244,20 @@ def pick(root,title,options,current,done,search=False):
         return
     height=min(12,len(items))
     win=sheet(root,title,452,min(root.winfo_screenheight()-100,106+height*30+(48 if search else 0)))
+    px=win.px
     def label(s):
-        tk.Label(win,text=s,font=(FAMILY,-20,"bold"),bg=BG,fg=INK).pack(anchor="w",padx=20,pady=(14,10))
+        tk.Label(win,text=s,font=(FAMILY,-px(20),"bold"),bg=BG,fg=INK).pack(anchor="w",padx=20,pady=(14,10))
     label(title)
     q=tk.StringVar()
     if search:
         bar=tk.Frame(win,bg=WHITE,highlightbackground="#CED4DD",highlightthickness=1)
         bar.pack(fill="x",padx=20,pady=(0,10))
-        entry=tk.Entry(bar,textvariable=q,relief="flat",font=(FAMILY,-15),fg=INK,highlightthickness=0)
+        entry=tk.Entry(bar,textvariable=q,relief="flat",font=(FAMILY,-px(15)),fg=INK,highlightthickness=0)
         entry.pack(fill="x",padx=9,pady=6)
     group=tk.Frame(win,bg=WHITE)
     group.pack(fill="both",expand=True,padx=20)
     values=tk.StringVar()
-    lb=tk.Listbox(group,listvariable=values,font=(FAMILY,-16),fg=INK,bg=WHITE,
+    lb=tk.Listbox(group,listvariable=values,font=(FAMILY,-px(16)),fg=INK,bg=WHITE,
                   highlightthickness=0,bd=0,activestyle="none",selectbackground=BLUE,
                   selectforeground=WHITE,exportselection=False)
     sb=ttk.Scrollbar(group,orient="vertical",command=lb.yview)
@@ -205,7 +265,7 @@ def pick(root,title,options,current,done,search=False):
     lb.configure(yscrollcommand=sb.set)
     lb.pack(side="left",fill="both",expand=True)
     tip=tk.StringVar()
-    tk.Label(win,textvariable=tip,font=(FAMILY,-13),fg=SUB,bg=BG).pack(anchor="w",padx=20,pady=10)
+    tk.Label(win,textvariable=tip,font=(FAMILY,-px(13)),fg=SUB,bg=BG).pack(anchor="w",padx=20,pady=10)
     def choose(event=None):
         if event and event.widget==lb and event.type==tk.EventType.ButtonRelease:
             bounds=lb.bbox(lb.nearest(event.y)) if lb.size() else None
@@ -244,6 +304,7 @@ def pick(root,title,options,current,done,search=False):
 
 def shortcut_editor(app):
     win=sheet(app.root,"快捷键",472,344)
+    px=win.px
     p=Painter(472,344)
     p.txt(24,31,"全局快捷键",22,INK,True)
     p.card(22,60,428,159,3)
@@ -260,26 +321,27 @@ def shortcut_editor(app):
         y=87+53*i
         p.txt(42,y,name)
         p.box(236,y-17,193,34,8,"#F1F3F7")
-        ent=tk.Entry(win,font=("Segoe UI",-16),relief="flat",fg=INK,bg="#F1F3F7",justify="center")
+        ent=tk.Entry(win,font=("Segoe UI",-px(16)),relief="flat",fg=INK,bg="#F1F3F7",justify="center")
         ent.insert(0,key)
-        ent.place(x=240,y=y-13,width=183,height=26)
+        ent.place(x=px(240),y=px(y-13),width=px(183),height=px(26))
         fields.append(ent)
-    cv.image=p.photo((472,344))
+    cv.image=p.photo((px(472),px(344)))
     cv.create_image(0,0,anchor="nw",image=cv.image)
     def save(e=None):
         error=app.commit_keys(tuple(f.get().strip() for f in fields))
         if error:
             cv.delete("error")
-            cv.create_rectangle(10,223,465,286,fill=BG,outline="",tags="error")
-            cv.create_text(26,254,text=error,width=414,anchor="w",fill="#C03936",font=(FAMILY,-14),tags="error")
+            cv.create_rectangle(px(10),px(223),px(465),px(286),fill=BG,outline="",tags="error")
+            cv.create_text(px(26),px(254),text=error,width=px(414),anchor="w",fill="#C03936",font=(FAMILY,-px(14)),tags="error")
         else:
             win.destroy()
             app.ui.invalidate()
     def press(e):
-        if 290<=e.y<=328:
-            if 351<=e.x<=451:save()
-            elif 277<=e.x<=342:win.destroy()
-            elif 17<=e.x<=101:
+        x,y=e.x/win.factor,e.y/win.factor
+        if 290<=y<=328:
+            if 351<=x<=451:save()
+            elif 277<=x<=342:win.destroy()
+            elif 17<=x<=101:
                 for f,k in zip(fields,("Up","Down","End")):
                     f.delete(0,"end")
                     f.insert(0,k)
@@ -405,6 +467,7 @@ class ChapterSearch(ChapterResults):
 
     def focus(self):
         if self.visible:
+            self.ui.reveal(390,470)
             self.entry.focus_set()
             self.entry.selection_range(0,"end")
             self.hint.place_forget()
@@ -442,8 +505,15 @@ class ChapterSearch(ChapterResults):
     def position_list(self):
         u=self.ui
         x,y=u.project(359,451)
-        h=min(206,max(44, min(8,len(self.matches))*24+14))
-        self.panel.place(x=x,y=y,width=round(399*u.scale),height=round(h*u.scale))
+        h=round(min(206,max(44, min(8,len(self.matches))*24+14))*u.scale)
+        below=u.body_bottom-y-6
+        above=u.project(359,407)[1]-u.bar_height-6
+        if below<h and above>below:
+            h=min(h,above)
+            y=u.bar_height+above+6-h
+        else:
+            h=min(h,below)
+        self.panel.place(x=x,y=y,width=round(399*u.scale),height=max(1,h))
         self.panel.lift()
 
     def submit(self,event=None):
@@ -583,14 +653,34 @@ class Desktop:
         self.root=r=a.root
         r.title("图显阅读器")
         r.configure(bg=BG)
-        r.minsize(min(760,r.winfo_screenwidth()-40),min(600,r.winfo_screenheight()-100))
+        self.min_width=min(760,r.winfo_screenwidth()-40)
+        self.min_height=min(600,r.winfo_screenheight()-100)
+        r.minsize(self.min_width,self.min_height)
         ratio=min(1.45,r.winfo_screenwidth()*.86/W,(r.winfo_screenheight()-106)/H,
                   max(1.,r.winfo_fpixels("1i")/96))
-        r.geometry(f"{round(W*ratio)}x{round(H*ratio)}")
-        try:r.iconbitmap(str(Path(__file__).with_name("reader.ico")))
-        except tk.TclError:pass
+        self.layout=a.desktop_layout
+        saved=self.layout.get("window")
+        if isinstance(saved,list) and len(saved)==4 and all(type(v)==int and abs(v)<100000 for v in saved):
+            x,y,w,h=fit_window(saved,work_area(r,*saved),(self.min_width,self.min_height),round(52*ratio))
+            r.geometry(f"{w}x{h}+{x}+{y}")
+        else:
+            r.geometry(f"{round(W*ratio)}x{round(H*ratio)}")
+        self.restore_zoom=self.layout.get("maximized") is True
+        r.bind("<Configure>",self.remember_window,add="+")
+        r.bind("<Map>",self.mapped,add="+")
+        offsets=self.layout.get("scroll")
+        self.positions={m:v for m,*_ in MODES
+            if isinstance(offsets,dict) and type(v:=offsets.get(m)) in (float,int) and 0<=v<=H*2}
+        self.layout_mode=None
         self.cv=tk.Canvas(r,bd=0,highlightthickness=0,bg=BG,takefocus=1)
         self.cv.pack(fill="both",expand=True)
+        # Sibling above the scrolling canvas and its native chapter widgets.
+        self.bar=tk.Canvas(r,bd=0,highlightthickness=0,bg=BG,takefocus=0)
+        self.foot=tk.Canvas(r,bd=0,highlightthickness=0,bg=BG,takefocus=0)
+        self.band_photo=self.poster=None
+        self.bar_photo=self.foot_photo=self.pin_photo=None
+        self.body_skip=0
+        self.pinned=False
         self.view=None
         self.state="pending"
         self.message=""
@@ -601,18 +691,45 @@ class Desktop:
         self.board=self.picture=None
         self.scale=1
         self.ox=self.oy=0
+        self.scroll_y=self.scroll_limit=0
+        self.content_height=H
+        self.footer_y=H-FOOTER_H//2
+        self.scroll_drag=None
         self.canvas_mode=None
         self.chapter=ChapterSearch(self)
-        self.cv.bind("<Configure>",lambda e:self.invalidate(95))
+        self.resize_job=self.finish_job=None
+        self.last_size=None
+        self.fast_frame=False
+        self.hints={}
+        self.tip=tk.Label(r,bg="#273344",fg=WHITE,bd=0,takefocus=False)
+        self.toast=tk.Label(r,bg="#173C36",fg=WHITE,bd=0,takefocus=False)
+        self.toast_job=self.controls_job=None
+        self.control_span=None
+        self.preview_active=False
+        self.scroll_hover=False
+        self.tip_job=self.pin_job=self.scroll_job=None
+        self.hot=None
+        self.pin_visible=False
+        self.pin_art=None
+        self.cv.bind("<Configure>",self.resize)
         self.cv.bind("<Map>",lambda e:self.invalidate())
         self.cv.bind("<Unmap>",lambda e:self.release())
         self.drag_light = False
+        self.bar.bind("<Button-1>",self.press)
+        self.bar.bind("<Motion>",self.motion)
+        self.bar.bind("<Leave>",self.leave)
         self.cv.bind("<Button-1>",self.press)
         self.cv.bind("<B1-Motion>",self.light_motion)
         self.cv.bind("<ButtonRelease-1>",self.light_release)
         self.cv.bind("<Motion>",self.motion)
-        self.cv.bind("<Leave>",lambda e:self.hover(-1))
-        self.cv.bind("<MouseWheel>",self.wheel)
+        self.cv.bind("<Leave>",self.leave)
+        self.foot.bind("<Button-1>",self.press)
+        self.foot.bind("<B1-Motion>",self.light_motion)
+        self.foot.bind("<ButtonRelease-1>",self.light_release)
+        self.foot.bind("<Motion>",self.motion)
+        self.foot.bind("<Leave>",self.leave)
+        for widget in (self.cv,self.bar,self.foot,self.chapter.entry,self.chapter.hint):
+            widget.bind("<MouseWheel>",self.wheel)
         for key,delta in (("Tab",1),("Shift-Tab",-1)):
             r.bind("<"+key+">",lambda e,d=delta:self.traverse(d))
         self.cv.bind("<Return>",self.activate)
@@ -624,11 +741,69 @@ class Desktop:
         for v in (a.full_theme,a.palette,a.flip,a.theme_flip,a.size,a.side,a.scroll_step,a.alerts,
                   a.reading_lyrics,a.reading_ai,a.fullscreen_lyrics,a.fullscreen_ai,
                   a.encoder_choice,a.delta,a.text_encoding,a.chapter_note,a.progress_mode):
-            v.trace_add("write",self.invalidate)
+            v.trace_add("write",self.invalidate if v is a.full_theme else self.invalidate_controls)
         a.note.trace_add("write",self.status)
         self.invalidate()
 
+    def mapped(self,event):
+        if event.widget is self.root and self.restore_zoom:
+            self.restore_zoom=False
+            self.root.state("zoomed")
+
+    def remember_window(self,event):
+        if event.widget is not self.root or not self.root.winfo_ismapped():return
+        state=self.root.state()
+        if state=="zoomed":
+            self.layout["maximized"]=True
+        elif state=="normal" and event.width>=self.min_width and event.height>=self.min_height:
+            x,y=self.root.winfo_x(),self.root.winfo_y()
+            if min(x,y)>-30000:
+                self.layout.update(window=[x,y,event.width,event.height],maximized=False)
+
+    def cancel_timer(self,name):
+        job=getattr(self,name,None)
+        if job is not None:
+            self.root.after_cancel(job)
+            setattr(self,name,None)
+
+    def resize(self,event):
+        # Throttle live resizing. A final high-quality pass follows the drag.
+        if self.resize_job is None:
+            self.resize_job=self.root.after(90,self.resize_frame)
+        self.cancel_timer("finish_job")
+        self.finish_job=self.root.after(155,self.finish_resize)
+
+    def resize_frame(self):
+        self.resize_job=None
+        if not self.board or self.job:return
+        w,h=self.cv.winfo_width(),self.cv.winfo_height()
+        if self.last_size==(w,h):return
+        if self.last_size and w==self.last_size[0]:
+            height=H if self.view else control_layout(self.app.screen_mode,round(h/self.scale)+self.body_skip)[0]
+            if height==self.content_height:
+                self.scroll_limit=max(0,round((height-self.body_skip)*self.scale)-h)
+                self.scroll_to(self.scroll_y)
+                self.chapter.position()
+                self.draw_scrollbar()
+                self.last_size=(w,h)
+                return
+        self.paint(fast=True)
+
+    def finish_resize(self):
+        self.finish_job=None
+        self.cancel_timer("resize_job")
+        if self.fast_frame or self.last_size!=(self.cv.winfo_width(),self.cv.winfo_height()):
+            self.invalidate()
+
     def release(self):
+        self.toast.place_forget()
+        self.preview_active=False
+        for name in ("resize_job","finish_job","pin_job","tip_job","scroll_job","toast_job","controls_job"):
+            self.cancel_timer(name)
+        self.tip.place_forget()
+        self.scroll_hover=False
+        self.hot=self.pin_art=self.pin_fade=None
+        self.pin_visible=False
         import bookshelf
         import theme_panel
         theme_panel.preview_art.cache_clear()
@@ -638,27 +813,116 @@ class Desktop:
             self.root.after_cancel(self.job)
             self.job=None
         self.cv.delete("all")
-        self.board=self.picture=self.p=None
+        self.bar.delete("all")
+        self.bar.place_forget()
+        self.foot.delete("all")
+        self.foot.place_forget()
+        self.band_photo=self.poster=None
+        self.foot_photo=self.pin_photo=None
+        self.bar_photo=self.board=self.picture=self.p=None
         self.targets=[]
         self.app.thumb=self.app.image=None
         face.cache_clear()
+
+    def saved(self,text):
+        if self.app.closing or not self.cv.winfo_ismapped():return
+        self.cancel_timer("toast_job")
+        scale=self.scale
+        self.toast.configure(text="✓  "+text,font=(FAMILY,-round(14*scale)),
+                             padx=round(16*scale),pady=round(9*scale))
+        self.toast.place(relx=.5,rely=1,y=-self.foot_height-round(12*scale),anchor="s")
+        self.toast.lift()
+        self.toast_job=self.root.after(1450,self.toast.place_forget)
+
+    def invalidate_controls(self,*_):
+        if self.view or not self.control_span or not self.board:
+            self.invalidate()
+        elif not self.job and not self.controls_job:
+            self.controls_job=self.root.after_idle(self.repaint_controls)
+
+    def repaint_controls(self):
+        self.controls_job=None
+        if self.job or not self.cv.winfo_ismapped():return
+        if (self.view or self.layout_mode!=self.app.screen_mode or not self.control_span
+                or self.last_size!=(self.cv.winfo_width(),self.cv.winfo_height())):
+            self.invalidate()
+            return
+        # Rebuild only the settings cards. Keep the preview, toolbar and footer alive.
+        first,last=self.control_span
+        suffix=self.targets[last:]
+        hints=self.hints
+        self.targets=self.targets[:first]
+        self.hints={k:v for k,v in hints.items() if k<first}
+        top=386
+        end=self.content_height-FOOTER_H
+        self.p=Painter(h=end-top,top=top)
+        getattr(self,"page_"+self.layout_mode)()
+        new_end=len(self.targets)
+        self.control_span=first,new_end
+        self.targets.extend(suffix)
+        self.hints.update({k+new_end-last:v for k,v in hints.items() if k>=last})
+        y=round(top*self.scale)-self.board_top-round(self.body_skip*self.scale)
+        patch=ImageTk.PhotoImage(self.p.im.resize((self.board.width(),self.board.height()-y),Image.Resampling.LANCZOS))
+        self.p=None
+        self.cv.tk.call(str(self.board),"copy",str(patch),"-to",0,y)
+        self.dismiss_tip()
+        self.hover(-1)
+        self.selection=-1
+        self.chapter.position()
 
     def invalidate(self,delay=0,*_):
         if self.app.closing or self.root.state() in ("withdrawn","iconic"):return
         if self.job:self.root.after_cancel(self.job)
         self.job=self.root.after(delay if isinstance(delay,int) else 1,self.paint)
 
+    @property
+    def fixed_end(self):
+        return PREVIEW_Y+PREVIEW_H+28 if self.pinned else PREVIEW_Y
+
+    @property
+    def bar_height(self):
+        return round(self.fixed_end*self.scale)
+
+    @property
+    def foot_height(self):
+        return 0 if self.view else round(FOOTER_H*self.scale)
+
+    @property
+    def body_bottom(self):
+        return self.cv.winfo_height()-self.foot_height
+
+    def in_footer(self,y):
+        return not self.view and y>=self.content_height-FOOTER_H
+
     def project(self,x,y):
-        return round(self.ox+x*self.scale),round(self.oy+y*self.scale)
+        if self.in_footer(y):
+            return round(self.ox+x*self.scale),self.body_bottom+round((y-self.content_height+FOOTER_H)*self.scale)
+        dy = 0 if y<self.fixed_end else self.oy-self.body_skip*self.scale
+        return round(self.ox+x*self.scale),round(dy+y*self.scale)
+
+    def logical_point(self,e):
+        x=(e.x-self.ox)/self.scale
+        if getattr(e,"widget",None) is self.foot:
+            y=self.content_height-FOOTER_H+e.y/self.scale
+        else:
+            y=e.y/self.scale if e.y<self.bar_height else (e.y-self.oy)/self.scale+self.body_skip
+        return x,y
 
     def find(self,e):
-        x,y=(e.x-self.ox)/self.scale,(e.y-self.oy)/self.scale
+        x,y=self.logical_point(e)
         return next((i for i,(l,t,w,h,_) in enumerate(self.targets) if l<=x<=l+w and t<=y<=t+h),-1)
 
     def press(self,e):
+        self.dismiss_tip()
         self.cv.focus_set()
-        x,y=(e.x-self.ox)/self.scale,(e.y-self.oy)/self.scale
-        if not self.view and 609 <= x <= 735 and 696 <= y <= 728:
+        x,y=self.logical_point(e)
+        if self.scroll_limit and self.bar_height<=e.y<self.body_bottom and e.x >= self.cv.winfo_width()-12:
+            self.draw_scrollbar()
+            top,thumb,travel=self.scrollbar()
+            self.scroll_drag=e.y-top if top<=e.y<=top+thumb else thumb/2
+            self.light_motion(e)
+            return
+        if not self.view and getattr(e,"widget",None) is self.foot and 609 <= x <= 735 and abs(y-self.footer_y)<=16:
             self.drag_light=True
             self.light_motion(e)
             return
@@ -668,11 +932,17 @@ class Desktop:
         if i>=0:self.targets[i][-1]()
 
     def light_motion(self,e):
-        if self.drag_light and not self.view:
+        if self.scroll_drag is not None:
+            _,_,travel=self.scrollbar()
+            self.scroll_to(round((e.y-self.bar_height-self.scroll_drag)*self.scroll_limit/travel))
+        elif self.drag_light and not self.view:
             self.app.change_light(round(((e.x-self.ox)/self.scale-616)*100/112))
             self.draw_light()
 
     def light_release(self,e):
+        if self.scroll_drag is not None:
+            self.scroll_drag=None
+            self.draw_scrollbar()
         if self.drag_light:
             self.light_motion(e)
             self.drag_light=False
@@ -687,44 +957,219 @@ class Desktop:
             self.draw_light()
 
     def draw_light(self):
-        self.cv.delete("light")
+        self.foot.delete("light")
         if self.view or not self.board:return
+        y=FOOTER_H//2
+        def point(x,y):
+            return round(x*self.scale),round(y*self.scale)
         v=self.app.brightness()
         x=616+112*v/100
         width=max(3,round(5*self.scale))
         for end,shade in ((728,"#D7DFEA"),(x,BLUE)):
-            self.cv.create_line(*self.project(616,712),*self.project(end,712),
+            self.foot.create_line(*point(616,y),*point(end,y),
                                 fill=shade,width=width,capstyle="round",tags="light")
-        self.cv.create_oval(*self.project(x-7,705),*self.project(x+7,719),
+        self.foot.create_oval(*point(x-7,y-7),*point(x+7,y+7),
                             fill=WHITE,outline=BLUE,width=max(1,round(1.5*self.scale)),tags="light")
-        self.cv.create_text(*self.project(766,712),text=f"{v}%",fill=INK,
+        self.foot.create_text(*point(766,y),text=f"{v}%",fill=INK,
                             font=(FAMILY,-round(14*self.scale)),tags="light")
 
+    def viewport(self,w,h):
+        old_scale=self.scale
+        self.scale=w/W
+        self.body_skip=PREVIEW_H if not self.view and self.app.preview_visible is False else 0
+        self.pinned=not self.view and not self.body_skip and self.app.preview_pinned is True
+        if self.view:
+            self.content_height=H
+        else:
+            self.content_height,_=control_layout(self.app.screen_mode,round(h/self.scale)+self.body_skip)
+        self.footer_y=self.content_height-FOOTER_H//2
+        height=round((self.content_height-self.body_skip)*self.scale)
+        self.scroll_limit=max(0,height-h)
+        mode=None if self.view else self.app.screen_mode
+        if mode and (self.layout_mode!=mode or old_scale!=self.scale):
+            self.scroll_y=round(self.positions.get(mode,0)*self.scale)
+        self.layout_mode=mode
+        self.scroll_y=min(self.scroll_y,self.scroll_limit)
+        self.ox,self.oy=0,-self.scroll_y
+        return w,height
+
+    def scrollbar(self):
+        h=max(1,self.body_bottom-self.bar_height)
+        thumb=min(h,max(36,round(h*h/(h+self.scroll_limit))))
+        travel=max(1,h-thumb)
+        return self.bar_height+round(travel*self.scroll_y/max(1,self.scroll_limit)),thumb,travel
+
+    def hide_scrollbar(self):
+        self.scroll_job=None
+        if self.scroll_drag is None and not self.scroll_hover:
+            self.cv.delete("scrollbar")
+
+    def draw_scrollbar(self):
+        self.cancel_timer("scroll_job")
+        self.cv.delete("scrollbar")
+        if self.scroll_limit:
+            top,thumb,_=self.scrollbar()
+            width=max(4,round(5*self.scale))
+            x=self.cv.winfo_width()-width
+            self.scroll_job=self.root.after(900,self.hide_scrollbar)
+            self.cv.create_line(x,top+4,x,top+thumb-4,fill="#909CAE",width=width,
+                                capstyle="round",tags="scrollbar")
+
+    def scroll_to(self,y):
+        y=min(self.scroll_limit,max(0,y))
+        if y==self.scroll_y:return
+        self.dismiss_tip()
+        self.cv.move("all",0,self.scroll_y-y)
+        self.scroll_y,self.oy=y,-y
+        if not self.view:
+            self.positions[self.app.screen_mode]=round(y/self.scale,3)
+            self.layout["scroll"]=self.positions.copy()
+        self.chapter.position()
+        self.draw_scrollbar()
+        self.footer_shadow()
+        self.sync_visibility()
+        self.sync_pin()
+
+    def footer_shadow(self):
+        self.foot.delete("shade")
+        if self.view or not self.scroll_y:return
+        for i,c in enumerate(("#D5DCE6","#E3E8EF","#EFF2F7")):
+            self.foot.create_rectangle(0,round(i*self.scale),self.cv.winfo_width(),
+                                       round((i+1)*self.scale),fill=c,outline="",tags="shade")
+
+    def reveal(self,top,bottom):
+        if not self.scroll_limit or top<self.fixed_end or self.in_footer(top):return
+        h=self.body_bottom
+        start=round((top-self.body_skip)*self.scale)-self.bar_height
+        end=round((bottom-self.body_skip)*self.scale)
+        self.scroll_to(min(start,max(self.scroll_y,end-h)))
+
     def wheel(self,e):
-        if self.view=="library":
-            self.card_step(1 if e.delta<0 else -1)
+        if not e.delta:return "break"
+        a=self.app
+        direction=1 if e.delta<0 else -1
+        if not self.view and self.chapter.opened:
+            self.chapter.step(direction)
             return "break"
-        if (not self.view and 582 <= (e.x-self.ox)/self.scale <= 793
-                and 694 <= (e.y-self.oy)/self.scale <= 730):
-            self.app.change_light(self.app.brightness()+(1 if e.delta>0 else -1))
-            self.draw_light()
-            return "break"
-        if not self.view and not self.app.fullscreen and self.app.path and not self.chapter.opened:
-            self.app.wheel(e)
+        left,top=self.project(0,PREVIEW_Y)
+        width=round(W*self.scale)
+        if (not self.view and not self.body_skip and (self.pinned or e.y>=self.bar_height)
+                and getattr(e,"widget",self.cv) in (self.cv,self.bar)
+                and left<=e.x<left+width and top<=e.y<top+round(width/4)):
+            if (a.screen_mode=="reading" and a.path and not a.screen_off and not a.standby
+                    and not (self.scroll_limit and e.x>=self.cv.winfo_width()-12)):
+                a.wheel(e)
+                return "break"
+        if self.scroll_limit:
+            # A wheel detent is 120 on Windows. Preserve smaller touchpad deltas.
+            step=max(1,round(60*self.scale*abs(e.delta)/120))
+            self.scroll_to(self.scroll_y+direction*step)
+        elif self.view=="library":
+            self.card_step(direction)
+        elif self.view=="shelf":
+            import bookshelf
+            last=max(0,(len(bookshelf.shelves(a.state))-1)//6)
+            self.shelf_page=min(last,max(0,self.shelf_page+direction))
+            self.invalidate()
+        return "break"
+
+    def sync_pin(self):
+        if self.pin_art is None:return
+        x,y=self.cv.winfo_pointerxy()
+        self.show_pin_at(x-self.cv.winfo_rootx(),y-self.cv.winfo_rooty())
+
+    def show_pin_at(self,x,y):
+        if self.pin_art is None:return
+        left,top=self.project(0,PREVIEW_Y)
+        inside=(left<=x<left+round(W*self.scale) and
+                max(self.bar_height if not self.pinned else 0,top)<=y<
+                min(self.body_bottom,top+round(PREVIEW_H*self.scale)))
+        self.show_pin(inside)
+
+    def show_pin(self,visible):
+        if self.pin_art is None or self.pin_visible==visible:return
+        self.pin_fade=None
+        self.pin_visible=visible
+        self.cancel_timer("pin_job")
+        canvas=self.bar if self.pinned else self.cv
+        if visible:
+            canvas.itemconfigure("pin",image=self.pin_photo,state="normal")
+        else:
+            self.pin_job=self.root.after(100,self.fade_pin,canvas,4)
+
+    def fade_pin(self,canvas,step):
+        self.pin_job=None
+        if step==0:
+            canvas.itemconfigure("pin",state="hidden",image=self.pin_photo)
+            self.pin_fade=None
+            return
+        im=self.pin_art.copy()
+        im.putalpha(im.getchannel("A").point(lambda a:a*step//5))
+        self.pin_fade=ImageTk.PhotoImage(im)
+        canvas.itemconfigure("pin",image=self.pin_fade)
+        self.pin_job=self.root.after(32,self.fade_pin,canvas,step-1)
+
+    def dismiss_tip(self):
+        self.cancel_timer("tip_job")
+        self.hot=None
+        self.tip.place_forget()
+
+    def show_tip(self,text):
+        self.tip_job=None
+        if not self.board or self.drag_light or self.scroll_drag is not None:return
+        x,y=self.cv.winfo_pointerxy()
+        x-=self.cv.winfo_rootx()
+        y-=self.cv.winfo_rooty()
+        if not (0<=x<self.cv.winfo_width() and 0<=y<self.cv.winfo_height()):return
+        self.tip.configure(text=text,font=(FAMILY,-round(12*self.scale)),
+                           padx=round(9*self.scale),pady=round(5*self.scale))
+        w,h=self.tip.winfo_reqwidth(),self.tip.winfo_reqheight()
+        x=max(4,min(x-w//2,self.cv.winfo_width()-w-4))
+        y=y-h-12 if y>h+18 else y+round(22*self.scale)
+        self.tip.place(x=x,y=y)
+        self.tip.lift()
+
+    def leave(self,e):
+        self.dismiss_tip()
+        self.hover(-1)
+        self.show_pin(False)
+        if self.scroll_hover:
+            self.scroll_hover=False
+            self.draw_scrollbar()
 
     def motion(self,e):
-        self.hover(self.find(e))
+        x,y=self.logical_point(e)
+        self.show_pin_at(e.x,e.y if e.widget is not self.foot else self.body_bottom+e.y)
+        at_edge=bool(self.scroll_limit and e.widget is self.cv and e.x>=self.cv.winfo_width()-12)
+        if at_edge!=self.scroll_hover:
+            self.scroll_hover=at_edge
+            self.draw_scrollbar()
+        i=self.find(e)
+        slider=e.widget is self.foot and 609<=x<=735 and abs(y-self.footer_y)<=16
+        key=(i,slider)
+        if key==self.hot:return
+        self.dismiss_tip()
+        self.hot=key
+        self.hover(i)
+        text="拖动调节小屏亮度" if slider else self.hints.get(i)
+        if text:self.tip_job=self.root.after(530,self.show_tip,text)
 
     def hover(self,i,keyboard=False):
-        self.cv.delete("ring")
-        self.cv.configure(cursor="hand2" if i>=0 and not keyboard else "")
+        for canvas in (self.cv,self.bar,self.foot):
+            canvas.delete("ring")
+            canvas.configure(cursor="hand2" if i>=0 and not keyboard else "")
         if i>=0:
             x,y,w,h,_=self.targets[i]
             x1,y1=self.project(x-1,y-1)
             x2,y2=self.project(x+w+1,y+h+1)
+            canvas=self.bar if y<self.fixed_end else self.cv
+            if self.in_footer(y):
+                canvas=self.foot
+                y1-=self.body_bottom
+                y2-=self.body_bottom
             r=round(10*self.scale)
             pts=(x1+r,y1,x2-r,y1,x2,y1,x2,y1+r,x2,y2-r,x2,y2,x2-r,y2,x1+r,y2,x1,y2,x1,y2-r,x1,y1+r,x1,y1)
-            self.cv.create_polygon(pts,fill="",smooth=True,outline="#007AFF" if keyboard else "#8DC0FA",
+            canvas.create_polygon(pts,fill="",smooth=True,outline="#007AFF" if keyboard else "#8DC0FA",
                                    width=2 if keyboard else 1,tags="ring")
 
     def traverse(self,d):
@@ -732,6 +1177,9 @@ class Desktop:
             if self.selection<0 and d<0:self.selection=0
             self.cv.focus_set()
             self.selection=(self.selection+d)%len(self.targets)
+            _,y,_,height,_=self.targets[self.selection]
+            self.reveal(y-6,y+height+6)
+            self.show_pin(self.targets[self.selection][-1]==self.toggle_pin)
             self.hover(self.selection,True)
         return "break"
 
@@ -748,6 +1196,8 @@ class Desktop:
             import bookshelf
             bookshelf.thumbnail.cache_clear()
         self.view=None
+        if self.canvas_mode!=mode:
+            self.scroll_y=0
         self.selection=-1
         if self.canvas_mode!=mode or self.state=="offline":
             self.app.image=self.app.thumb=None
@@ -758,6 +1208,7 @@ class Desktop:
         self.invalidate()
 
     def open_panel(self,key):
+        self.scroll_y=0
         self.selection=-1
         if key=="shelf":
             self.shelf_page=0
@@ -768,14 +1219,25 @@ class Desktop:
         self.view=key
         if key=="library":
             self.card_page=0
-            self.app.read_card_themes()
+            self.app.read_card_themes(reuse=True)
         self.invalidate()
+
+    def reset_position(self):
+        if self.positions.pop(self.app.screen_mode,None) is not None:
+            self.layout["scroll"]=self.positions.copy()
+        self.scroll_y=0
+
+    def home(self):
+        self.reset_position()
+        self.chapter.close()
+        self.back()
 
     def back(self):
         self.open_panel(None)
         self.app.compose()
 
-    def hit(self,x,y,w,h,action):
+    def hit(self,x,y,w,h,action,hint=None):
+        if hint:self.hints[len(self.targets)]=hint
         self.targets.append((x,y,w,h,action))
 
     def button(self,x,y,w,label,action,primary=False,icon=None):
@@ -784,7 +1246,10 @@ class Desktop:
         ink=WHITE if primary else INK
         if icon:p.icon(icon,x+20,y,18,ink)
         p.txt(x+w/2+(11 if icon else 0),y,label,14,ink,False,"m")
-        if action:self.hit(x,y-18,w,36,action)
+        if action:
+            hints={"息屏":"关闭实体小屏显示，保留当前模式","亮屏":"恢复实体小屏显示",
+                   "阅读排版":"调整字体、字间距和标点排版","跳转":"跳转到所选章节"}
+            self.hit(x,y-18,w,36,action,hints.get(label))
 
     def row(self,y,key,label,color,sub=None):
         self.p.tile(62,y,key,color)
@@ -837,23 +1302,55 @@ class Desktop:
         self.book_notice=text
         self.invalidate()
 
+    def set_preview(self,visible):
+        self.reset_position()
+        self.app.preview_visible=visible
+        self.app.preview_due=0
+        self.app.setting_notice=True
+        self.app.save_progress()
+        self.invalidate()
+
+    def toggle_pin(self):
+        self.reset_position()
+        self.app.preview_pinned=not self.app.preview_pinned
+        self.app.setting_notice=True
+        self.app.save_progress()
+        self.invalidate()
+
     def toolbar(self):
         p,a=self.p,self.app
-        p.logo(32,18)
-        p.txt(85,38,"图显阅读器",19,INK,True)
+        p.logo(32,12)
+        if self.view:
+            p.txt(85,32,"图显阅读器",19,INK,True)
+            self.hit(28,9,161,46,self.home,"返回主界面")
+        else:
+            p.txt(85,18,"图显阅读器",18,INK,True)
+            self.hit(28,8,49,48,self.home,"回到页面顶部")
+            self.hit(82,4,101,26,self.home)
+            shown=a.preview_visible
+            p.box(84,34,95,23,11,"#DCE4F1")
+            p.box(84,32,95,23,11,WHITE,"#D6E4F7")
+            p.txt(97,44,"隐藏预览" if shown else "展开预览",12.5,BLUE,True)
+            p.icon("prev" if shown else "next",163,44,15,BLUE)
+            self.hit(82,31,99,27,lambda:self.set_preview(not shown),"只切换电脑端预览，实体小屏保持显示")
         if getattr(self,"book_notice",""):
-            p.txt(239,38,self.book_notice,13,"#167A55",True,"m",limit=104)
-        for x,label,k,cmd in ((312,"书架","book",lambda:self.open_panel("shelf")),
-                              (399,"主题库","layers",lambda:self.open_panel("library")),
-                              (502,"快捷键","key",a.edit_hotkeys),
-                              (604,"设置","settings",lambda:self.open_panel("settings"))):
+            p.txt(310,32,self.book_notice,13,"#167A55",limit=170)
+        for x,label,k,cmd in ((537,"书架","book",lambda:self.open_panel("shelf")),
+                              (633,"主题库","layers",lambda:self.open_panel("library")),
+                              (740,"快捷键","key",a.edit_hotkeys),
+                              (846,"设置","settings",lambda:self.open_panel("settings"))):
             current=(self.view=="shelf" and k=="book") or (self.view=="settings" and k=="settings") or (self.view in ("library","movies") and k=="layers")
-            p.icon(k,x,38,20,BLUE if current else "#414A59")
-            p.txt(x+17,38,label,14,BLUE if current else "#323D4E")
-            self.hit(x-16,20,86,36,cmd)
-        p.box(671,26,1,23,0,HAIR)
-        self.button(687,38,98,"导出预览",a.export_page,icon="share")
-        self.button(796,38,112,"打开书籍",a.open_dialog,True,"open")
+            if current:p.box(x-14,14,86,36,10,"#E6EFFD")
+            p.icon(k,x,32,20,BLUE if current else "#495467")
+            p.txt(x+17,32,label,14,BLUE if current else "#323D4E")
+            self.hit(x-14,14,86,36,cmd,{"书架":"管理图书与阅读进度","主题库":"管理本地和 SD 卡主题","快捷键":"修改全局快捷键","设置":"偏好设置  Ctrl + ,"}[label])
+
+    def control_cards(self,mode):
+        _,cards=control_layout(mode,self.content_height)
+        for y,height,count in cards:
+            self.p.card(32,y,876,height,count)
+            step=height//count
+            yield tuple(y+step*i+step//2 for i in range(count))
 
     def modes(self):
         p,a=self.p,self.app
@@ -869,26 +1366,38 @@ class Desktop:
             color=BLUE if active else "#515C6D"
             p.icon(icon,x+70,351,21,color)
             p.txt(x+91,351,name,15,color,active)
-            self.hit(x,331,217,40,lambda m=mode:self.mode(m))
+            self.hit(x,331,217,40,lambda m=mode:self.mode(m),f"{name}  Ctrl + {i+1}")
 
-    def paint(self):
-        self.job=None
+    def paint(self,fast=False):
+        self.cancel_timer("job")
+        self.cancel_timer("controls_job")
+        self.control_span=None
+        self.fast_frame=fast
+        resample=Image.Resampling.BILINEAR if fast else Image.Resampling.LANCZOS
         a=self.app
         if a.closing or not self.cv.winfo_ismapped():return
         w,h=self.cv.winfo_width(),self.cv.winfo_height()
-        self.scale=min(w/W,h/H)
+        self.last_size=(w,h)
+        size=self.viewport(w,h)
         if self.scale<.3:return
-        size=(round(W*self.scale),round(H*self.scale))
-        self.ox,self.oy=(w-size[0])//2,(h-size[1])//2
+        # Keep room for the chapter field and a result when both bars are fixed.
+        minimum=max(self.min_height,self.bar_height+self.foot_height+round(112*self.scale))
+        if self.root.minsize()!=(self.min_width,minimum):
+            self.root.minsize(self.min_width,minimum)
+        self.dismiss_tip()
+        self.cancel_timer("pin_job")
+        self.cancel_timer("scroll_job")
+        self.pin_art=self.pin_fade=None
+        self.pin_visible=False
+        self.hints.clear()
         self.targets=[]
-        self.p=p=Painter()
+        self.p=p=Painter(h=self.content_height)
         self.toolbar()
         if self.view:
             self.management()
         else:
             mode=a.screen_mode
-            p.box(32,79,876,219,18,"#DCE0E8")
-            p.box(32,76,876,219,18,"#151D2C")
+            p.box(0,PREVIEW_Y,W,PREVIEW_H,0,"#151D2C")
             source=a.theme_source() if mode=="fullscreen" else None
             label=("独立动画" if source and source[0] in ("sd","loop") else
                    "打开一本 TXT 或 EPUB 开始阅读" if mode=="reading" and not a.path else
@@ -896,60 +1405,113 @@ class Desktop:
             if a.screen_off:
                 label="小屏已息屏" if a.parked else "正在等待小屏息屏"
             p.txt(470,186,label,16,"#CCD3E0",False,"m")
-            if not a.screen_off and not a.standby and mode=="fullscreen" and a.full_theme.get() in a.movies:
-                self.movie_poster(a.movies[a.full_theme.get()],76)
-            p.txt(907,310,"1920 × 480",12.5,SUB,False,"r")
+            if not self.body_skip and not a.screen_off and not a.standby and mode=="fullscreen" and a.full_theme.get() in a.movies:
+                self.movie_poster(a.movies[a.full_theme.get()],PREVIEW_Y,wide=True)
+            p.txt(907,312,"1920 × 480",12.5,SUB,False,"r")
             self.modes()
+            first=len(self.targets)
             getattr(self,"page_"+mode)()
+            self.control_span=first,len(self.targets)
+            y=self.footer_y
+            p.box(0,y-FOOTER_H//2,W,FOOTER_H,0,"#FCFDFE")
+            p.rule(0,y-FOOTER_H//2,W)
             hint=a.hotkey_pair[2]
-            p.txt(34,712,"切换模式",13,SUB)
+            p.txt(34,y,"切换模式",13,SUB)
             n=min(136,max(40,len(hint)*8+18))
-            p.box(99,701,n,22,6,WHITE,"#DDE2EA")
-            p.txt(99+n/2,712,hint,12,SUB,True,"m",n-6)
-            self.hit(96,697,n+6,30,a.switch_theme)
+            p.box(99,y-11,n,22,6,WHITE,"#DDE2EA")
+            p.txt(99+n/2,y,hint,12,SUB,True,"m",n-6)
+            self.hit(96,y-15,n+6,30,a.switch_theme,"切换显示模式")
             if mode=="reading":
-                p.txt(118+n,712,"翻页   "+a.hotkey_pair[0]+"  /  "+a.hotkey_pair[1],13,SUB,limit=245)
-                p.txt(440,712,"Ctrl + G   跳转章节",13,SUB)
+                p.txt(118+n,y,"翻页   "+a.hotkey_pair[0]+"  /  "+a.hotkey_pair[1],13,SUB,limit=245)
+                p.txt(440,y,"Ctrl + G   跳转章节",13,SUB)
             else:
-                p.txt(118+n,712,"Ctrl + 1 – 4   直达各模式",13,SUB)
-            p.icon("rotate",736,310,15,BLUE)
-            p.txt(804,310,"重新连接",12.5,BLUE,False,"r")
-            self.hit(723,297,88,26,a.retry_sd)
-            p.icon("sun",594,712,20,"#526178")
-            self.hit(740,696,52,32,self.edit_light)
-            self.button(805,712,103,"亮屏" if a.screen_off else "息屏",
+                p.txt(118+n,y,"Ctrl + 1 – 4   直达各模式",13,SUB)
+            reconnect=self.state=="offline"
+            p.icon("rotate" if reconnect else "share",736,312,15,BLUE)
+            p.txt(804,312,"重新连接" if reconnect else "导出预览",12.5,BLUE,False,"r")
+            self.hit(723,300,88,24,a.retry_sd if reconnect else a.export_page,
+                     "重新连接小屏" if reconnect else "将当前预览保存为图片")
+            p.icon("sun",594,y,20,"#526178")
+            self.hit(740,y-16,52,32,self.edit_light,"点击输入亮度百分比")
+            self.button(805,y,103,"亮屏" if a.screen_off else "息屏",
                         a.toggle_power,a.screen_off,"screen")
         self.cv.delete("all")
-        self.board=p.photo(size)
+        self.bar.delete("all")
+        split=self.bar_height
+        # Leave a hole in the backing store for the live photo, including
+        # the pinned layout. Keep the loading poster only until the first frame.
+        show=not self.view and not self.body_skip
+        self.band_photo=self.poster=self.picture=None
+        head=round(PREVIEW_Y*self.scale)
+        bottom=head+round(w/4)
+        self.board_top=bottom if show and not self.pinned else split
+        cut=(PREVIEW_Y+PREVIEW_H if show and not self.pinned else self.fixed_end+self.body_skip)*2
+        if show and (a.image is None or a.screen_off):
+            poster=p.im.crop((0,PREVIEW_Y*2,W*2,(PREVIEW_Y+PREVIEW_H)*2))
+            self.poster=ImageTk.PhotoImage(poster.resize((w,bottom-head),resample))
+            canvas=self.bar if self.pinned else self.cv
+            canvas.create_image(*self.project(0,PREVIEW_Y),image=self.poster,anchor="nw",tags="poster")
+        if self.pinned:
+            band=p.im.crop((0,(PREVIEW_Y+PREVIEW_H)*2,W*2,self.fixed_end*2))
+            self.band_photo=ImageTk.PhotoImage(band.resize((w,split-bottom),resample))
+            self.bar.create_image(0,bottom,image=self.band_photo,anchor="nw")
+        # Native widgets scroll with the body, behind the two fixed siblings.
+        self.foot.delete("all")
+        self.foot_photo=self.pin_photo=None
+        end=p.im.height
+        if self.view:
+            self.foot.place_forget()
+        else:
+            end-=FOOTER_H*2
+            footer=p.im.crop((0,end,W*2,p.im.height))
+            self.foot_photo=ImageTk.PhotoImage(footer.resize((w,self.foot_height),resample))
+            self.foot.create_image(0,0,image=self.foot_photo,anchor="nw")
+            self.foot.place(x=0,rely=1,anchor="sw",relwidth=1,height=self.foot_height)
+        top=p.im.crop((0,0,W*2,PREVIEW_Y*2))
+        body=p.im.crop((0,cut,W*2,end))
         self.p=None
-        self.cv.create_image(self.ox,self.oy,image=self.board,anchor="nw")
+        self.bar_photo=ImageTk.PhotoImage(top.resize((w,head),resample))
+        self.board=ImageTk.PhotoImage(body.resize((w,size[1]-self.board_top-self.foot_height),resample))
+        self.bar.create_image(0,0,image=self.bar_photo,anchor="nw")
+        self.bar.place(x=0,y=0,width=w,height=split)
+        self.cv.create_image(self.ox,self.oy+self.board_top,image=self.board,anchor="nw")
         self.selection=-1
         self.cv.configure(cursor="")
+        self.bar.configure(cursor="")
         self.status()
         self.draw_light()
+        if not self.view and not self.body_skip:
+            self.draw_pin()
+        self.sync_visibility()
         self.preview()
         self.chapter.position()
+        self.footer_shadow()
+        if self.scroll_hover or self.scroll_drag is not None:self.draw_scrollbar()
+        self.sync_pin()
 
     def connected(self,state,message=""):
         if self.state==state and self.message==message:return
+        changed=(state=="offline") != (self.state=="offline")
         self.state=state
         self.message=message
         if state=="offline":
             self.app.image=self.picture=None
-            self.invalidate()
+        if changed:self.invalidate()
         self.status()
 
     def status(self,*_):
         if not self.board or self.app.closing:return
         a=self.app
         self.cv.delete("status")
+        self.bar.delete("status")
         color,label={"online":("#26B45A","已连接"),"offline":("#F18223","等待连接"),
                      "pending":("#8893A5","连接中" if a.autosend else "未连接")}[self.state]
         def live(x,y,s,clr,n=13):
-            self.cv.create_text(*self.project(x,y),anchor="w",text=s,fill=clr,
+            canvas=self.bar if y<self.fixed_end else self.cv
+            canvas.create_text(*self.project(x,y),anchor="w",text=s,fill=clr,
                                 font=(FAMILY,-round(n*self.scale)),tags="status")
-        self.cv.create_oval(*self.project(205,34),*self.project(213,42),fill=color,outline="",tags="status")
-        live(220,38,label,SUB)
+        self.bar.create_oval(*self.project(205,28),*self.project(213,36),fill=color,outline="",tags="status")
+        live(220,32,label,SUB)
         msg=a.note.get()
         if self.view in ("library","movies"):
             return
@@ -961,23 +1523,75 @@ class Desktop:
             msg=self.message
         if a.hotkey_error:msg=a.hotkey_error
         msg=msg.replace("\n"," ")
-        if len(msg)>45:msg=msg[:44]+"…"
-        live(33,310,msg,SUB if self.state!="offline" else "#BB5410")
+        if len(msg)>43:msg=msg[:42]+"…"
+        live(33,312,msg,SUB if self.state!="offline" else "#BB5410")
 
-    def preview(self):
-        if not self.board or self.view:return
+    def draw_pin(self):
+        # Separate overlay so live frames can be replaced without rebuilding the button.
+        canvas=self.bar if self.pinned else self.cv
+        p=Painter(PIN_SIZE,PIN_SIZE,transparent=True)
+        p.box(0,0,PIN_SIZE-.5,PIN_SIZE-.5,10,BLUE if self.pinned else "#1A2436CE",
+              "#92C9FF" if self.pinned else "#FFFFFF75")
+        p.icon("pin",PIN_SIZE/2,PIN_SIZE/2,18,WHITE)
+        side=round(PIN_SIZE*self.scale)
+        self.pin_art=p.im.resize((side,side),Image.Resampling.LANCZOS)
+        self.pin_photo=ImageTk.PhotoImage(self.pin_art)
+        canvas.create_image(*self.project(PIN_X,PIN_Y),anchor="nw",image=self.pin_photo,tags="pin",state="hidden")
+        self.hit(PIN_X,PIN_Y,PIN_SIZE,PIN_SIZE,self.toggle_pin,
+                 "取消固定，预览随页面滚动" if self.pinned else "固定预览，滚动时保持可见")
+
+    def preview_in_view(self):
+        if self.view or self.body_skip or not self.app.preview_visible:return False
+        if not self.board:return True
+        return self.pinned or self.project(0,PREVIEW_Y+PREVIEW_H)[1]>self.bar_height
+
+    def sync_visibility(self):
+        active=self.preview_in_view()
+        if active==self.preview_active:return
+        self.preview_active=active
+        self.app.preview_due=0
+        if active and self.board and self.app.image is None and self.poster is None:
+            self.invalidate()
+        if not active:
+            import theme_panel
+            self.cv.delete("preview")
+            self.bar.delete("preview")
+            self.picture=self.app.image=self.app.preview_dial=None
+            theme_panel.preview_art.cache_clear()
+
+    def preview(self,pane=None,origin=0):
+        if not self.board or not self.preview_in_view():return
         a=self.app
-        self.cv.delete("preview")
+        canvas=self.bar if self.pinned else self.cv
         if a.image is None or a.screen_off:
+            canvas.delete("preview")
             self.picture=None
             return
-        size=round(876*self.scale),round(219*self.scale)
-        im=a.image.resize(size,Image.Resampling.LANCZOS).convert("RGBA")
-        mask=Image.new("L",size,0)
-        ImageDraw.Draw(mask).rounded_rectangle((0,0,size[0]-1,size[1]-1),round(16*self.scale),255)
-        im.putalpha(mask)
+        if self.poster is not None:
+            canvas.delete("poster")
+            self.poster=None
+        width=round(W*self.scale)
+        size=width,round(width/4)
+        method=Image.Resampling.BILINEAR if self.fast_frame else Image.Resampling.BICUBIC
+        picture=getattr(self,"picture",None)
+        if pane is not None and picture and picture.width()==width:
+            start=round(origin*width/1920)
+            end=round((origin+pane.width)*width/1920)
+            patch=ImageTk.PhotoImage(pane.resize((end-start,size[1]),method))
+            canvas.tk.call(str(self.picture),"copy",str(patch),"-to",start,0)
+            return
+        im=a.image.resize(size,method)
+        if im.mode!="RGB":im=im.convert("RGB")
+        if (picture and picture.width()==width and picture.height()==size[1]
+                and canvas.find_withtag("preview")):
+            self.picture.paste(im)
+            return
+        canvas.delete("preview")
         self.picture=ImageTk.PhotoImage(im)
-        self.cv.create_image(*self.project(32,76),anchor="nw",image=self.picture,tags="preview")
+        canvas.create_image(*self.project(0,PREVIEW_Y),anchor="nw",image=self.picture,tags="preview")
+        canvas.tag_raise("pin")
+        canvas.tag_raise("ring")
+        self.cv.tag_raise("scrollbar")
 
     def title(self,y,title):
         self.p.txt(33,y,title,16,INK,True)
@@ -1004,27 +1618,35 @@ class Desktop:
              lambda v:self.setvar(a.full_theme,v,a.select_full_theme),True)
 
     def page_fullscreen(self):
-        a,p=self.app,self.p
+        a=self.app
         src=a.theme_source()
         standalone=src and src[0] in ("sd","loop")
-        p.card(32,393,876,177,3)
-        self.row(423,"palette","全屏主题","#4088F7")
-        self.choose(519,423,369,a.full_theme.get(),self.themes)
+        (theme,info,manage),(flip,transfer)=self.control_cards("fullscreen")
+        self.row(theme,"palette","全屏主题","#4088F7")
+        self.choose(484,theme,404,a.full_theme.get(),self.themes)
         if standalone:
-            self.row(482,"sd","独立动画","#8D61E6","使用内置监控主题可显示实时数据和顶部信息")
-            self.button(740,482,148,"返回内置监控",self.builtin)
+            self.row(info,"sd","独立动画","#8D61E6","切回监控主题可查看实时数据")
+            self.button(740,info,148,"返回内置监控",self.builtin)
         elif src:
-            self.row(482,"spark","显示 AI 状态","#8D61E6","切换至内置魅蓝主题可使用歌词")
-            self.switch(844,482,a.fullscreen_ai,lambda:a.change_header(True,True))
-        else:self.header(482,True)
-        self.row(541,"rotate","翻转 180°","#FF9641",
-                 "卡内视频方向由文件决定" if src and src[0]=="sd" else None)
-        self.switch(844,541,a.theme_flip,a.apply_theme_flip,not src or src[0]!="sd")
-        p.card(32,586,876,72)
-        if standalone:
-            self.row(622,"layers","主题与 SD 卡","#4285ED","浏览本地主题或读取卡内视频")
-            self.button(762,622,126,"管理主题",lambda:self.open_panel("library"))
-        else:self.transmission(622)
+            self.row(info,"spark","显示 AI 状态","#8D61E6","切换至内置魅蓝主题可使用歌词")
+            self.switch(844,info,a.fullscreen_ai,lambda:a.change_header(True,True))
+        else:self.header(info,True)
+        self.row(manage,"layers","主题管理","#5481DB","管理本地主题、动画与 SD 卡")
+        if not standalone:self.button(613,manage,130,"编辑布局",self.edit_layout)
+        self.button(758,manage,130,"打开主题库",lambda:self.open_panel("library"))
+        self.row(flip,"rotate","翻转 180°","#FF9641",
+                 "卡内视频方向由文件决定" if src and src[0]=="sd" else "与音乐和 AI 模式共用")
+        self.switch(844,flip,a.theme_flip,a.apply_theme_flip,not src or src[0]!="sd")
+        self.transmission(transfer)
+
+    def edit_layout(self):
+        from theme_editor import open_editor
+        open_editor(self.app)
+
+    def mouse_menu(self):
+        from edge_mouse import EDGES
+        pick(self.root,"边缘停留半秒进入，右键或 Esc 返回",
+             EDGES,self.app.edge,self.app.configure_edge)
 
     def builtin(self):
         self.setvar(self.app.full_theme,self.default_theme,self.app.select_full_theme)
@@ -1062,34 +1684,34 @@ class Desktop:
             self.button(570,429,100,"打开书籍",a.open_dialog)
         self.button(683,429,96,"向前翻",a.previous if a.path else None,icon="prev")
         self.button(792,429,96,"向后翻",a.next if a.path else None,True,"next")
-        p.card(32,479,876,206,4)
-        p.txt(54,505,"字号",15,INK,True)
+        (size,palette),(side,header,encoding)=self.control_cards("reading")
         def number(v,values,title,unit,cb):
             self.options(title,v,[(str(n),f"{n} {unit}") for n in values],cb)
-        self.choose(100,505,88,a.size.get()+" px",lambda:number(a.size,FONT_SIZES,"正文字号","px",a.settings_changed))
-        p.txt(211,505,"每次滚动",15,INK,True)
-        self.choose(285,505,81,a.scroll_step.get()+" 行",lambda:number(a.scroll_step,SCROLL_STEPS,"每次滚动","行",a.save_progress))
-        p.txt(391,505,"文字编码",15,INK,True)
-        self.choose(466,505,124,a.text_encoding.get(),lambda:self.options("文字编码",a.text_encoding,[(n,n) for n in ENC],a.encoding_changed))
-        p.txt(614,505,"章节识别",15,INK,True)
+        self.row(size,"caption","正文字号","#477DF5")
+        self.choose(187,size,118,a.size.get()+" px",lambda:number(a.size,FONT_SIZES,"正文字号","px",a.settings_changed))
+        p.txt(361,size,"每次滚动",15,INK,True)
+        self.choose(449,size,112,a.scroll_step.get()+" 行",lambda:number(a.scroll_step,SCROLL_STEPS,"每次滚动","行",a.save_settings))
+        self.button(740,size,148,"阅读排版",lambda:self.open_panel("typography"),icon="settings")
+        self.row(palette,"palette","阅读配色","#FE963B")
+        colors=("白色","羊皮纸","护眼绿","黑色")
+        self.segment(449,palette,439,colors,a.palette.get(),lambda v:self.setvar(a.palette,v,a.settings_changed),
+                     [PALETTES[c][0] for c in colors])
+        self.row(side,"screen","小说位置","#3583F2")
+        self.segment(245,side,181,("左侧","右侧"),a.side.get(),lambda v:self.setvar(a.side,v,a.settings_changed))
+        p.txt(738,side,"翻转 180°",14)
+        self.switch(844,side,a.flip,a.settings_changed)
+        self.header(header,False)
+        self.row(encoding,"data","文字编码","#32A595")
+        self.choose(245,encoding,181,a.text_encoding.get(),lambda:self.options("文字编码",a.text_encoding,[(n,n) for n in ENC],a.encoding_changed))
+        p.txt(561,encoding,"章节识别",15,INK,True)
         if a.path and a.path.suffix.lower()==".txt":
             if a.chapter_mode=="auto":
                 label="自动识别中…" if a.chapter_loading else "自动 · "+chapters.LABELS[a.chapter_rule]
             else:
                 label=chapters.RULES[a.chapter_mode]
-            self.choose(690,505,198,label,self.chapter_rules)
+            self.choose(665,encoding,223,label,self.chapter_rules)
         else:
-            p.txt(886,505,"EPUB 目录" if a.path else "打开 TXT 后可选",14,SUB,False,"r")
-        self.row(556,"palette","阅读配色","#FE963B")
-        colors=("白色","羊皮纸","护眼绿","黑色")
-        self.segment(502,556,386,colors,a.palette.get(),lambda v:self.setvar(a.palette,v,a.settings_changed),
-                     [PALETTES[c][0] for c in colors])
-        self.row(608,"book","小说位置","#3583F2")
-        self.segment(502,608,166,("左侧","右侧"),a.side.get(),lambda v:self.setvar(a.side,v,a.settings_changed))
-        p.txt(738,608,"翻转 180°",14)
-        self.switch(844,608,a.flip,a.settings_changed)
-        self.header(659,False)
-        self.button(252,608,196,"排版、净化与进度",lambda:self.open_panel("typography"))
+            p.txt(886,encoding,"EPUB 目录" if a.path else "打开 TXT 后可选",14,SUB,False,"r")
 
     def page_music(self):
         p,a=self.p,self.app
@@ -1097,44 +1719,42 @@ class Desktop:
         track=lyrics.selected()
         source=track.source if track else "通用"
         delay=lyrics.offset(source)
-        p.card(32,393,876,165,3)
+        (player,local,adjust),(cloud,encoder,flip,sd)=self.control_cards("music")
         text="洛雪本机 API、酷我、网易云和 Windows 音乐会话"
         if track:
             timing=("手动对时" if track.manual else "进度估算") if track.estimated else "播放器进度"
             text=timing+("   ·   已载入同步歌词" if track.lines else "   ·   暂无时间轴歌词")
-        self.row(421,"music",("已识别   "+source) if track else "自动识别播放器","#F24468",text)
+        self.row(player,"music",("已识别   "+source) if track else "自动识别播放器","#F24468",text)
         if track and track.estimated:
-            self.button(617,421,103,"手动对时",a.align_clock)
-        self.button(731,421,156,"选择 LRC 目录",a.lyric_directory)
-        self.row(476,"settings","歌词校准","#407AFF",source+"   ·   只调整歌词，按播放器记忆")
+            self.button(761,player,126,"手动对时",a.align_clock)
+        self.row(local,"caption","本地歌词","#46A982","从指定文件夹读取 LRC 歌词")
+        self.button(731,local,156,"选择 LRC 目录",a.lyric_directory)
+        self.row(adjust,"settings","歌词校准","#407AFF",source+"   ·   按播放器记忆")
         for x,label,step in ((408,"提前 0.5", -500),(497,"提前 0.1",-100),
                              (684,"延后 0.1",100),(773,"延后 0.5",500),(860,"归零",0)):
-            self.button(x-39,476,78 if step else 65,label,lambda d=step:a.adjust_lyrics(source,d))
-        p.txt(591,476,(f"{delay/1000:+.1f} s" if delay else "0.0 s"),15,BLUE,True,"m")
-        self.row(531,"layers","网易云自动补词","#E95B57","本地歌词优先，缺失时仅用歌曲 ID 向网易云请求")
-        self.button(763,531,124,"已开启" if lyrics.cloud_enabled else "已关闭",a.toggle_cloud_lyrics,lyrics.cloud_enabled)
-        p.card(32,570,876,108,2)
-        self.row(597,"disc","唱片编码","#745AE5")
-        self.choose(202,597,300,dict(VIDEO)[a.backend],lambda:self.options("唱片编码",a.encoder_choice,VIDEO,a.change_encoder))
-        p.txt(816,597,"翻转 180°",15,INK,False,"r")
-        self.switch(844,597,a.theme_flip,a.apply_theme_flip)
-        self.row(651,"sd","保存唱片到 SD 卡","#3A90EF","保存后独立播放循环动画，不含实时歌词")
-        self.button(737,651,150,"保存并播放",a.save_turn)
+            self.button(x-39,adjust,78 if step else 65,label,lambda d=step:a.adjust_lyrics(source,d))
+        p.txt(591,adjust,(f"{delay/1000:+.1f} s" if delay else "0.0 s"),15,BLUE,True,"m")
+        self.row(cloud,"layers","网易云自动补词","#E95B57","本地歌词优先，缺失时用歌曲 ID 向网易云请求")
+        self.button(763,cloud,124,"已开启" if lyrics.cloud_enabled else "已关闭",a.toggle_cloud_lyrics,lyrics.cloud_enabled)
+        self.row(encoder,"disc","唱片编码","#745AE5")
+        self.choose(558,encoder,330,dict(VIDEO)[a.backend],lambda:self.options("唱片编码",a.encoder_choice,VIDEO,a.change_encoder))
+        self.row(flip,"rotate","翻转 180°","#FF9641","与全屏和 AI 模式共用")
+        self.switch(844,flip,a.theme_flip,a.apply_theme_flip)
+        self.row(sd,"sd","保存唱片到 SD 卡","#3A90EF","保存后独立播放循环动画，不含实时歌词")
+        self.button(737,sd,150,"保存并播放",a.save_turn)
 
     def page_ai(self):
-        p,a=self.p,self.app
-        p.card(32,393,876,177,3)
-        self.row(423,"spark","Codex  与  Antigravity","#8B62E4","仅在本机读取任务状态与时间")
-        self.button(753,423,135,"查看最近状态",a.show_status)
-        self.row(482,"alert","托盘任务提醒","#38B773")
-        self.switch(844,482,a.alerts,a.toggle_alerts)
-        self.row(541,"rotate","翻转 180°","#FF9641","与全屏和音乐模式共用")
-        self.switch(844,541,a.theme_flip,a.apply_theme_flip)
-        p.card(32,586,876,72)
-        self.row(622,"caption","在其他模式显示 AI 状态","#347EF7","可以分别开启，开启后会关闭对应模式的歌词")
-        for x,title,var,full in [(671,"全屏",a.fullscreen_ai,True),(786,"阅读",a.reading_ai,False)]:
-            p.txt(x,622,title,14)
-            self.switch(x+53,622,var,lambda f=full:a.change_header(f,True))
+        a=self.app
+        (status,alerts),(full_row,read_row,flip)=self.control_cards("ai")
+        self.row(status,"spark","Codex  与  Antigravity","#8B62E4","仅在本机读取任务状态与时间")
+        self.button(753,status,135,"查看最近状态",a.show_status)
+        self.row(alerts,"alert","托盘任务提醒","#38B773")
+        self.switch(844,alerts,a.alerts,a.toggle_alerts)
+        for y,title,var,full in [(full_row,"全屏监控",a.fullscreen_ai,True),(read_row,"小说阅读",a.reading_ai,False)]:
+            self.row(y,"caption",title+"中显示 AI 状态","#347EF7","开启后关闭对应模式的歌词")
+            self.switch(844,y,var,lambda f=full:a.change_header(f,True))
+        self.row(flip,"rotate","翻转 180°","#FF9641","与全屏和音乐模式共用")
+        self.switch(844,flip,a.theme_flip,a.apply_theme_flip)
 
     def open_shelf_book(self,path):
         from tkinter import messagebox
@@ -1194,6 +1814,8 @@ class Desktop:
         p.txt(33,150,f"{len(paths)} 本   ·   按最近阅读排序",14,SUB)
         p.txt(906,150,getattr(self,"shelf_message","") or "拖入 TXT / EPUB 保存到书架，点击书籍开始阅读",13,"#167A55",False,"r",limit=575)
         self.button(783,111,125,"返回预览",self.back)
+        if paths:
+            self.button(637,111,134,"打开书籍",a.open_dialog,True,"open")
         if not paths:
             p.card(32,182,876,423)
             p.icon("book",470,322,54,BLUE)
@@ -1261,7 +1883,7 @@ class Desktop:
         p.card(32,156,876,136)
         p.txt(54,199,"排版预览",16,INK,True)
         p.txt(54,228,f"{a.layout_size} px   ·   {a.palette.get()}",14,SUB)
-        p.txt(54,253,"示例文字",13,SUB)
+        p.txt(54,253,"阅读加强" if style.enhanced else "默认排版",13,BLUE if style.enhanced else SUB)
         sample=a.type_sample().resize((1280,232),Image.Resampling.LANCZOS)
         mask=Image.new("L",sample.size)
         ImageDraw.Draw(mask).rounded_rectangle((0,0,1279,231),radius=20,fill=255)
@@ -1269,7 +1891,7 @@ class Desktop:
         self.title(313,"文字")
         p.txt(486,313,"内容与进度",16,INK,True)
         p.card(32,338,423,287,4)
-        p.card(485,338,423,287,3)
+        p.card(485,338,423,287,4)
         for i,(key,label,opts,unit) in enumerate((("family","字体",tuple(rt.FAMILIES),""),
                   ("bold","加粗",(),""),("spacing","字间距",rt.GAPS," px"),("height","行距",rt.HEIGHTS,"%"))):
             y=374+i*72
@@ -1279,9 +1901,10 @@ class Desktop:
                             lambda k=key,o=opts,l=label,u=unit:choose(k,o,l,u))
             else:
                 flag(389,y,key)
-        for i,(key,title,sub) in enumerate((("smart","智能排版","段首缩进两字，去除多余空行"),
+        for i,(key,title,sub) in enumerate((("enhanced","阅读加强","紧凑标点，均衡行尾留白"),
+                    ("smart","智能排版","段首缩进两字，去除多余空行"),
                     ("clean","小说净化","过滤网址、常见广告及同号重复正文"))):
-            y=386+95*i
+            y=374+72*i
             p.txt(506,y-11,title,15,INK,True)
             p.txt(506,y+14,sub,13,SUB,limit=309)
             flag(843,y,key)
@@ -1289,9 +1912,9 @@ class Desktop:
         hint={"整书":"从书首到书末","章节":"每章重新计进度","隐藏":"不显示进度线"}[mode]
         if mode=="章节" and a.path and not a.chapter_loading and not a.bounds:
             hint="未识别到章节"
-        p.txt(506,565,"阅读进度线",15,INK,True)
-        p.txt(506,590,hint,13,SUB,limit=140)
-        self.segment(652,576,235,("整书","章节","隐藏"),mode,
+        p.txt(506,579,"阅读进度线",15,INK,True)
+        p.txt(506,604,hint,13,SUB,limit=140)
+        self.segment(652,590,235,("整书","章节","隐藏"),mode,
                      lambda v:self.setvar(a.progress_mode,v,a.progress_changed))
         p.txt(34,657,"排版和净化只影响阅读显示，原书文件保持不变。",13,SUB)
         if style.clean and a.chapter_loading:
@@ -1384,11 +2007,14 @@ class Desktop:
             hint="当前固件尚未验证删除指令，仅支持查看与播放。"
         p.txt(34,705,a.card_message or hint,13,SUB if card or busy else "#BB5410",limit=870)
 
-    def movie_poster(self,movie,y):
+    def movie_poster(self,movie,y,wide=False):
         try:
             with Image.open(movie.poster) as frame:
                 if frame.size!=(876,219):
                     return False
+                if wide:
+                    self.p.im.paste(frame.convert("RGB").resize((2*W,2*PREVIEW_H),Image.Resampling.LANCZOS),(0,2*y))
+                    return True
                 poster=frame.convert("RGB").resize((1752,438),Image.Resampling.LANCZOS)
             mask=Image.new("L",poster.size)
             ImageDraw.Draw(mask).rounded_rectangle((0,0,1751,437),30,fill=255)
@@ -1429,7 +2055,7 @@ class Desktop:
             p.txt(886,417,"导入后可在这里切换",14,SUB,False,"r")
         self.row(478,"rotate","翻转 180°","#F59039","与全屏和待机共用方向，预览始终正向")
         def change_direction():
-            a.save_progress()
+            a.save_settings()
             if a.fullscreen and a.autosend:
                 a.compose()
             self.invalidate()
@@ -1452,6 +2078,33 @@ class Desktop:
             else:
                 p.txt(770,642,"SD 卡忙碌中…",14,SUB,False,"m")
         p.txt(34,697,a.import_message or "两种方向各保留一份，单个文件小于 24 MB。",14,BLUE if importing or a.copying else SUB,limit=866)
+
+    def diagnostics(self):
+        win=sheet(self.root,"运行诊断",650,492)
+        px=win.px
+        bar=tk.Frame(win,bg=BG)
+        bar.pack(side="bottom",fill="x",padx=px(16),pady=px(12))
+        body=tk.Frame(win,bg="white")
+        body.pack(fill="both",expand=True,padx=px(16),pady=(px(16),0))
+        scroll=tk.Scrollbar(body)
+        scroll.pack(side="right",fill="y")
+        text=tk.Text(body,wrap="char",font=(FAMILY,-px(14)),fg=INK,bg="white",
+                     relief="flat",padx=px(14),pady=px(10),spacing3=px(4),yscrollcommand=scroll.set)
+        text.pack(fill="both",expand=True)
+        scroll.configure(command=text.yview)
+        text.tag_configure("heading",font=(FAMILY,-px(16),"bold"))
+        def refresh():
+            text.configure(state="normal")
+            text.delete("1.0","end")
+            for line in self.app.health.describe().splitlines():
+                text.insert("end",line+"\n","heading" if line.startswith(("USB 传输","进程资源","最近记录")) else ())
+            text.yview_moveto(0)
+            text.configure(state="disabled")
+        for label,action in (("关闭",win.destroy),("刷新",refresh)):
+            tk.Button(bar,text=label,command=action,width=9,font=(FAMILY,-px(14)),
+                      relief="flat",bg="white",fg=INK).pack(side="right",padx=px(5))
+        refresh()
+        return win
 
     def management(self):
         if self.view=="movies":
@@ -1479,6 +2132,9 @@ class Desktop:
                 self.button(751,372,137,"打开或关闭",a.desktop.toggle_pad)
             else:
                 self.row(372,"key","JX-13 蓝牙遥控器","#858E9C","未启用。如需使用，请重新运行安装程序并勾选 JX-13")
+            self.button(291,111,134,"运行诊断",self.diagnostics)
+            self.button(645,111,126,"软件更新",a.update_menu)
+            self.button(438,111,194,"鼠标穿屏 · "+a.edge,self.mouse_menu)
             self.title(435,"桌面与后台")
             p.card(32,455,876,204,4)
             self.row(481,"screen","电脑锁屏时","#376ED4","解锁后恢复原模式及亮度")

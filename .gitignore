@@ -1,5 +1,9 @@
 /reading-progress.json
 /reading-progress.tmp
+/reading-progress.bak
+/reading-progress.bak.tmp
+/reading-progress.corrupt
+/reading-progress.corrupt.tmp
 /.workbuddy/
 .pytest_cache/
 /88inchtheme/
@@ -26,3 +30,5 @@ __pycache__/
 /enabled.cfg
 /disabled.cfg
 /animations/
+/.updates/
+/theme-layouts/

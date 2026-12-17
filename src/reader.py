@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from PIL import Image, ImageDraw
-from music_panel import render_music, release_music, banner
+from music_panel import render_music, release_music, banner, progress_pixels
 import book_cache
 import bookshelf
 import reading_tools as rt
@@ -30,11 +30,15 @@ import media_import
 import theme_panel
 from overlay_layers import reading_metrics
 from desktop_controls import DesktopControls, single_instance, close_handle
-from installation import remote_enabled
+from installation import remote_enabled, reader_icon
 from telemetry import Sensors
 from fullscreen_theme import FullscreenTheme, Playback
-from vendor_theme import catalog
-from turzx_usb import DeviceUnavailable, close_session, display_image, set_brightness, blank_frame
+def catalog(directory):
+    from vendor_theme import catalog as discover
+    return discover(directory)
+
+from reader_health import Health
+from turzx_usb import transfers, DeviceUnavailable, close_session, display_image, set_brightness, blank_frame
 
 WIDTH, HEIGHT, PANE = 1920, 480, 640
 MIRROR_WIDTH = WIDTH - PANE
@@ -52,8 +56,8 @@ DEFAULT_THEME = "魅蓝 CN（内置）"
 CARD_PREFIX = "SD · "
 LOOP_THEME = "魅蓝 CN（纯动画 · SD 优先）"
 OCEAN_THEME = "海洋馆（纯动画 · SD 优先）"
-NO_LINE_START = "、。，．·：；！？）》」』】〕〉…—％，。；：?!,.;:%)]}"
-NO_LINE_END = "（《「『【〔〈([{"
+NO_LINE_START = "”’、。，．·：；！？）》」』】〕〉…—％，。；：?!,.;:%)]}"
+NO_LINE_END = "“‘（《「『【〔〈([{"
 PALETTES = {
     "羊皮纸": ("#f0e7d7", "#25201b"),
     "白色": ("#ffffff", "#1d1d1d"),
@@ -95,15 +99,27 @@ def encoding_for(path):
         return "gb18030"
     return "utf-8-sig"
 
+def text_box(size, style):
+    """Keep classic margins unless the reader opts into the adaptive grid."""
+    spacing = style.spacing
+    if not style.enhanced or not spacing:
+        return MARGIN, PANE - 2 * MARGIN - 3
+    min_margin = 22
+    columns = (PANE - 2 * min_margin + spacing) // (size + spacing)
+    width = columns * (size + spacing) - spacing
+    return (PANE - width) // 2, width
+
+
 def break_line(text, start, size, style=rt.DEFAULT):
+    _, limit = text_box(size, style)
     width = 0
     position = start
     while position < len(text):
         character = text[position]
         if character == "\n":
             return text[start:position], position + 1
-        width += rt.advance(size, style.family, character) + (style.spacing if position>start else 0)
-        if width > PANE - MARGIN * 2 - 3:
+        width += rt.cell(size, style, character)[1]
+        if width - style.spacing > limit:
             break
         position += 1
     end = max(start + 1, position)
@@ -111,6 +127,12 @@ def break_line(text, start, size, style=rt.DEFAULT):
         if text[end] in NO_LINE_START or text[end - 1] in NO_LINE_END:
             while end-start>2 and (text[end] in NO_LINE_START or text[end-1] in NO_LINE_END):
                 end -= 1
+            # Avoid a large hole when a cluster of marks straddles the edge.
+            # Keep an isolated stop or a closing quote with its preceding text.
+            if (style.enhanced and position - end > 2 and text[position] in "、，。！？：；"
+                    and text[position-1] in "、，。！？：；"
+                    and position + 1 < len(text) and text[position+1] != "\n"):
+                end = position
         elif text[end - 1].isascii() and text[end - 1].isalnum() and text[end].isascii() and text[end].isalnum():
             space = text.rfind(" ", max(start, end - 12), end)
             if space > start:
@@ -123,10 +145,10 @@ def visible_lines(size,style=rt.DEFAULT):
     return TEXT_HEIGHT // style.pitch(size)
 
 
-def read_lines(path, encoding, offset, size, limit, style=rt.DEFAULT, skips=(), rule="chapter"):
+def read_lines(path, encoding, offset, size, limit, style=rt.DEFAULT, skips=(), rule="chapter", *, soft=None):
     """Lay out a short text window and record each wrapped line's seek cookie."""
     if style.smart or style.clean:
-        return rt.read_window(path,encoding,offset,size,limit,style,skips,break_line,rule)
+        return rt.read_window(path,encoding,offset,size,limit,style,skips,break_line,rule,soft=soft)
     with path.open(encoding=encoding) as book:
         book.seek(offset)
         text = book.read(8192).replace("\t", "\u3000")
@@ -137,6 +159,8 @@ def read_lines(path, encoding, offset, size, limit, style=rt.DEFAULT, skips=(), 
             offsets.append(book.tell())
             line, end = break_line(text, position, size, style)
             lines.append(line.rstrip())
+            if soft is not None:
+                soft.append(end < len(text) and text[end-1] != "\n")
             book.read(end - position)
             position = end
         return lines, offsets
@@ -153,23 +177,16 @@ def source_position(cookie):
 
 
 @lru_cache(maxsize=1)
-def reading_page(lines, size, palette, style=rt.DEFAULT, progress=None):
+def reading_page(lines, size, palette, style=rt.DEFAULT, progress=None, soft=()):
     background, foreground = PALETTES[palette]
     page = Image.new("RGB", (PANE, HEIGHT), background)
     draw = ImageDraw.Draw(page)
     pitch = style.pitch(size)
     top = (HEIGHT - (visible_lines(size,style) - 1) * pitch - size) // 2
-    face=rt.font(size,style.family)
+    left, width = text_box(size, style)
     for row, line in enumerate(lines):
-        y=top+row*pitch
-        if style.spacing:
-            x=MARGIN
-            for ch in line:
-                draw.text((x,y),ch,font=face,fill=foreground,anchor="la",stroke_width=int(style.bold))
-                x+=rt.advance(size,style.family,ch)+style.spacing
-        else:
-            draw.text((MARGIN, y), line, font=face, fill=foreground,
-                      anchor="lt", stroke_width=int(style.bold))
+        target = width if row < len(soft) and soft[row] else None
+        rt.draw_line(draw, (left,top+row*pitch), line, size, style, foreground, target)
     if progress is not None:
         color="#73BDD0" if palette=="黑色" else "#537B88"
         draw.rectangle((0,476,PANE-1,478),fill="#39464E" if palette=="黑色" else "#BAC6C4")
@@ -180,10 +197,10 @@ def reading_page(lines, size, palette, style=rt.DEFAULT, progress=None):
 
 
 def render(lines, size, palette, side, metrics=None, theme_frame=0, *, overlay=False,
-           lyrics=None, notice="", style=rt.DEFAULT, progress=None):
+           lyrics=None, notice="", style=rt.DEFAULT, progress=None, soft=()):
     image = Image.new("RGBA" if overlay else "RGB", (WIDTH, HEIGHT))
     origin = MIRROR_WIDTH if side == "右侧" else 0
-    image.paste(reading_page(tuple(lines), size, palette,style,progress), (origin, 0))
+    image.paste(reading_page(tuple(lines), size, palette,style,progress,soft), (origin, 0))
     theme_panel.draw_dial(image, 0 if origin else PANE, MIRROR_WIDTH, metrics,
                           theme_frame, background=not overlay, lyrics=lyrics)
     return banner(image, notice, 640 if origin else 1280)
@@ -258,18 +275,105 @@ class ScreenOutput:
     style: rt.Layout = rt.DEFAULT
     progress: float | None = None
     standby: bool = False
+    pointer: tuple | None = None
+    soft: tuple = ()  # True only for rows continued within the same paragraph.
+    preview_dial: tuple | None = None
 
-def load_state():
+def _read_state(path):
+    raw=path.read_bytes()
     try:
-        data = json.loads(STATE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        data=json.loads(raw.decode("utf-8-sig"))
+    except (ValueError,RecursionError):
+        return raw,None
+    if (not isinstance(data,dict) or not data or
+            not isinstance(data.get("_preferences",{}),dict) or
+            not isinstance(data.get("_chapter_modes",{}),dict) or
+            not isinstance(data.get("_last_book"),(str,type(None))) or
+            not isinstance(data.get("_shelf",[]),list) or
+            not all(isinstance(item,str) for item in data.get("_shelf",[]))):
+        return raw,None
+    prefs=data.get("_preferences",{})
+    keys=prefs.get("hotkeys_v2",[])
+    if (not isinstance(keys,list) or not all(isinstance(k,str) for k in keys)
+            or not isinstance(prefs.get("layout",{}),dict)
+            or not isinstance(prefs.get("desktop_layout",{}),dict)
+            or not any(k in ("_preferences","_shelf","_last_book","_chapter_modes")
+                       or isinstance(v,dict) for k,v in data.items())):
+        return raw,None
+    return raw,data
+
+
+def _replace_state(path,raw):
+    tmp=STATE.with_suffix(".tmp") if path==STATE else path.with_name(path.name+".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(path)
+
+
+def load_state(report=lambda message:None):
+    backup=STATE.with_suffix(".bak")
+    try:
+        raw,data=_read_state(STATE)
+    except FileNotFoundError:
+        raw=data=None
+    except OSError:
+        report("主文件暂时无法读取")
+        raw=data=None
+    if data is not None:
+        # Seed existing installations and finish a mirror interrupted after commit.
+        try:
+            if not backup.exists() or backup.read_bytes()!=raw:
+                _replace_state(backup,raw)
+        except OSError:
+            report("主文件正常，备份更新失败")
+        return data
+
+    damaged=raw is not None
+    for path in (backup,STATE.with_suffix(".tmp")):
+        try:
+            saved,good=_read_state(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            damaged=True
+            continue
+        if good is None:
+            damaged=True
+            continue
+        try:
+            if raw is not None:
+                _replace_state(STATE.with_suffix(".corrupt"),raw)
+            if path==backup:
+                _replace_state(STATE,saved)
+            else:
+                # Preserve the sole remaining valid temporary file until commit.
+                path.replace(STATE)
+                _replace_state(backup,saved)
+        except OSError:
+            report("已载入备用配置，磁盘修复未完成")
+        else:
+            report("已从本地备份恢复" if path==backup else "已从临时文件恢复")
+        return good
+    if damaged:
+        try:
+            if raw is not None:
+                _replace_state(STATE.with_suffix(".corrupt"),raw)
+        except OSError:
+            report("无有效备份，损坏文件留存失败")
+        else:
+            report("无有效备份，已采用默认设置")
+    return {}
+
 
 def write_state(state):
-    temporary=STATE.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state,ensure_ascii=False),encoding="utf-8")
-    temporary.replace(STATE)
+    raw=json.dumps(state,ensure_ascii=False).encode("utf-8")
+    _replace_state(STATE,raw)
+    # Backup failure must not roll back a committed bookshelf transaction.
+    if state:
+        try:
+            _replace_state(STATE.with_suffix(".bak"),raw)
+        except OSError:
+            return False
+    return True
 
 
 def encoding_label(codec):
@@ -290,7 +394,46 @@ def prepare_book(path,signature,encoding):
     return text,encoding,text.stat().st_size
 
 
+class TrayRoot(tk.Tk):
+    """Tcl handles timers and native messages until the first Tk window."""
+    def __init__(self):
+        super().__init__(useTk=False)
+        self.on_ready = None
+
+    def loadtk(self):
+        if not self._tkloaded:
+            super().loadtk()
+            self.withdraw()
+            if self.on_ready:
+                self.on_ready()
+
+    def state(self, newstate=None):
+        if not self._tkloaded and newstate is None:
+            return "withdrawn"
+        return super().state(newstate)
+
+    def grab_current(self):
+        return super().grab_current() if self._tkloaded else None
+
+    def focus_set(self):
+        if self._tkloaded:
+            super().focus_set()
+
+    def destroy(self):
+        self.quit()
+        if self._tkloaded:
+            super().destroy()
+        else:
+            tk.Misc.destroy(self)
+
+    def mainloop(self, n=0):
+        # A normal Tk mainloop exits immediately with no toplevels.
+        super().mainloop(-1)
+
+
 class Reader:
+    edge = "关闭"
+    edge_mouse = pointer_panel = None
     progress_value=None
     standby=False
     manual_off=False
@@ -316,6 +459,9 @@ class Reader:
         self.page_number = 1
         self.frame = None
         self.image = None
+        self.preview_dial = None
+        self.preview_last = 0.
+        self.setting_notice = False
         self.fullscreen = False
         self.music = False
         self.video = None
@@ -344,7 +490,8 @@ class Reader:
         self.player.adaptive_sd = True
         self.probe_due = 0.
         self.full_player = FullscreenTheme(APP_DIR, self.player, encode_live_frame, encode_overlay)
-        self.local_themes = catalog(APP_DIR)
+        self.defer_catalog = isinstance(root,TrayRoot)
+        self.local_themes = {} if self.defer_catalog else catalog(APP_DIR)
         self.card_catalog = sd_library.Catalog(APP_DIR)
         self.player.on_install = self.record_card_install
         self.card_inventory = None
@@ -373,17 +520,26 @@ class Reader:
         self.pending = None
         self.future = None
         self.executor = ThreadPoolExecutor(max_workers=1)
-        self.state = load_state()
+        self.health=Health(STATE.with_name("reader-health.log"),transfers)
+        if getattr(sys,"frozen",False):
+            self.health.install()
+        self.state = load_state(self.health.config_event)
         preferences = self.state.get("_preferences", {})
         if not isinstance(preferences, dict):
             preferences = {}
+        if preferences.get("mouse_edge") in ("下边缘","上边缘","左边缘","右边缘"):
+            self.edge = preferences["mouse_edge"]
         self.full_player.lyrics.configure(preferences)
         self.music_info = None
         self.style = rt.Layout.load(preferences.get("layout"))
+        self.preview_visible = preferences.get("preview_visible") is not False
+        self.preview_pinned = preferences.get("preview_pinned") is True
+        layout = preferences.get("desktop_layout")
+        self.desktop_layout = dict(layout) if isinstance(layout,dict) else {}
         mode=preferences.get("progress_mode")
         if mode not in ("整书","章节","隐藏"):
             mode="隐藏" if preferences.get("chapter_bar") is False else "章节"
-        self.progress_mode=tk.StringVar(value=mode)
+        self.progress_mode=tk.StringVar(root,value=mode)
         def saved_level(key):
             value = preferences.get(key)
             return value if type(value) is int and 1 <= value <= 100 else 100
@@ -391,7 +547,7 @@ class Reader:
         self.full_light = saved_level("full_brightness")
         self.lock_off = preferences.get("lock_off") is True
         self.exit_off = preferences.get("exit_off") is not False
-        self.lock_animation=tk.BooleanVar(value=preferences.get("lock_animation") is not False)
+        self.lock_animation=tk.BooleanVar(root,value=preferences.get("lock_animation") is not False)
         self.movies=media_import.catalog(APP_DIR)
         self.movie_choice=next(iter(self.movies),"")
         self.import_job=None
@@ -399,7 +555,7 @@ class Reader:
         self.import_message=""
         self.import_stop=threading.Event()
         scene=preferences.get("lock_scene")
-        self.lock_scene=tk.StringVar(value=scene if isinstance(scene,str) and
+        self.lock_scene=tk.StringVar(root,value=scene if isinstance(scene,str) and
                                      (scene=="魅蓝" or scene in self.movies) else "海洋馆")
         self.skips = self.bounds = ()
         self.total_bytes=0
@@ -407,10 +563,10 @@ class Reader:
         if self.screen_mode not in ("reading","fullscreen","music","ai"):
             self.screen_mode = "fullscreen"
         self.before_music = preferences.get("before_music") == "reading"
-        self.delta = tk.StringVar(value=preferences.get("delta") if preferences.get("delta") in
+        self.delta = tk.StringVar(root,value=preferences.get("delta") if preferences.get("delta") in
                                   ("qsv","nvenc","x264") else "")
         backend = preferences.get("encoder")
-        self.encoder_choice = tk.StringVar(value=backend if backend in ("qsv","nvenc","x264","loop-qsv","loop-nvenc") else "loop")
+        self.encoder_choice = tk.StringVar(root,value=backend if backend in ("qsv","nvenc","x264","loop-qsv","loop-nvenc") else "loop")
         self.backend = self.encoder_choice.get()
         saved_keys = preferences.get("hotkeys_v2", hotkeys.DEFAULTS)
         try:
@@ -419,21 +575,25 @@ class Reader:
         except (TypeError, ValueError):
             self.hotkey_pair = hotkeys.DEFAULTS
 
-        self.text_encoding = tk.StringVar(value="自动编码")
+        self.text_encoding = tk.StringVar(root,value="自动编码")
         saved_size = preferences.get("font_size")
         self.layout_size = saved_size if type(saved_size) is int and saved_size in FONT_SIZES else 32
-        self.size = tk.StringVar(value=str(self.layout_size))
+        self.size = tk.StringVar(root,value=str(self.layout_size))
         saved_step = preferences.get("scroll_step")
         if type(saved_step) is int and saved_step == 1:
             saved_step = SCROLL_STEPS[0]
         step_value = saved_step if type(saved_step) is int and saved_step in SCROLL_STEPS else DEFAULT_STEP
-        self.scroll_step = tk.StringVar(value=str(step_value))
+        self.scroll_step = tk.StringVar(root,value=str(step_value))
         saved_palette = preferences.get("palette")
-        self.palette = tk.StringVar(value=saved_palette if isinstance(saved_palette, str) and saved_palette in PALETTES else "羊皮纸")
+        self.palette = tk.StringVar(root,value=saved_palette if isinstance(saved_palette, str) and saved_palette in PALETTES else "羊皮纸")
         side=preferences.get("side")
-        self.side=tk.StringVar(value=side if side in ("左侧","右侧") else "右侧")
-        self.flip = tk.BooleanVar(value=preferences.get("reading_flip") is not False)
+        self.side=tk.StringVar(root,value=side if side in ("左侧","右侧") else "右侧")
+        self.flip = tk.BooleanVar(root,value=preferences.get("reading_flip") is not False)
         theme = preferences.get("full_theme")
+        if (self.defer_catalog and isinstance(theme,str) and theme not in
+                (DEFAULT_THEME,LOOP_THEME,OCEAN_THEME) and not theme.startswith(CARD_PREFIX) and theme not in self.movies):
+            self.local_themes = catalog(APP_DIR)
+            self.defer_catalog = False
         if not isinstance(theme, str) or (theme not in self.local_themes and theme not in self.movies and theme not in (LOOP_THEME,OCEAN_THEME) and not theme.startswith(CARD_PREFIX)):
             theme = DEFAULT_THEME
         if theme==OCEAN_THEME and not ocean_clip(preferences.get("theme_flip") is not False):
@@ -442,30 +602,22 @@ class Reader:
             self.movie_choice=theme
         elif self.lock_scene.get() in self.movies:
             self.movie_choice=self.lock_scene.get()
-        self.full_theme = tk.StringVar(value=theme)
-        self.theme_flip = tk.BooleanVar(value=preferences.get("theme_flip") is not False)
-        self.chapter_text = tk.StringVar()
-        self.chapter_note = tk.StringVar(value="输入章号或选择章节")
-        self.note = tk.StringVar(value="请选择要显示的模式")
+        self.full_theme = tk.StringVar(root,value=theme)
+        self.theme_flip = tk.BooleanVar(root,value=preferences.get("theme_flip") is not False)
+        self.chapter_text = tk.StringVar(root)
+        self.chapter_note = tk.StringVar(root,value="输入章号或选择章节")
+        self.note = tk.StringVar(root,value="请选择要显示的模式")
         self.update_theme_choices()
         self.refresh_job=root.after(160, self.refresh_theme)
-        for key in ("<Left>", "<Prior>", "<Shift-space>"):
-            root.bind(key, self.key_previous)
-        for key in ("<Right>", "<Next>", "<space>"):
-            root.bind(key, self.key_next)
-        root.bind("<Control-g>", self.focus_chapter)
-        root.bind("<Home>", lambda e:self.first() if self.reading_keys() else None)
-        root.bind("<Control-o>",self.open_dialog)
         legacy = preferences.get("lyrics") is not False
-        self.reading_lyrics = tk.BooleanVar(value=preferences.get("reading_lyrics", legacy) is True)
-        self.fullscreen_lyrics = tk.BooleanVar(value=preferences.get("fullscreen_lyrics", legacy) is True)
-        self.reading_ai = tk.BooleanVar(value=preferences.get("reading_ai") is True and not self.reading_lyrics.get())
-        self.fullscreen_ai = tk.BooleanVar(value=preferences.get("fullscreen_ai") is True and not self.fullscreen_lyrics.get())
-        self.alerts = tk.BooleanVar(value=preferences.get("ai_alerts") is True)
+        self.reading_lyrics = tk.BooleanVar(root,value=preferences.get("reading_lyrics", legacy) is True)
+        self.fullscreen_lyrics = tk.BooleanVar(root,value=preferences.get("fullscreen_lyrics", legacy) is True)
+        self.reading_ai = tk.BooleanVar(root,value=preferences.get("reading_ai") is True and not self.reading_lyrics.get())
+        self.fullscreen_ai = tk.BooleanVar(root,value=preferences.get("fullscreen_ai") is True and not self.fullscreen_lyrics.get())
+        self.alerts = tk.BooleanVar(root,value=preferences.get("ai_alerts") is True)
         if root.state() != "withdrawn":
             self.ensure_ui()
         self.schedule_status()
-        root.protocol("WM_DELETE_WINDOW", self.minimize_to_background)
         self.desktop = DesktopControls(root, self.show_window, self.close, self.desktop_key,
                                        enable_remote=remote_enabled(APP_DIR))
         self.tray_search = None
@@ -481,14 +633,71 @@ class Reader:
         self.desktop.screen_off = self.screen_off
         if self.standby:
             self.schedule_status()
-        root.bind("<Map>", self.window_visibility, add="+")
-        root.bind("<Unmap>", self.window_visibility, add="+")
+        if isinstance(root,TrayRoot):
+            root.on_ready = self.bind_window
+        else:
+            self.bind_window()
+        self.auto_updates = preferences.get("auto_updates") is True
+        self.update_job = self.update_timer = None
+        checked=preferences.get("last_checked")
+        self.last_checked=checked if type(checked) is int else 0
+        self.pending_install = None
+        if self.auto_updates and getattr(sys,"frozen",False):
+            self.update_timer=root.after(45000,self.daily_update)
         self.sync_chapter_key()
         self.cleanup_job = root.after(8000, self.prune_cache)
         self.start_hotkeys()
+        if self.edge!="关闭":
+            self.configure_edge(self.edge,save=False)
+
+    def configure_edge(self,edge,save=True):
+        from edge_mouse import EDGES, OFF, EdgeMouse
+        if self.edge_mouse:
+            self.edge_mouse.stop()
+        self.edge = edge if edge in EDGES else OFF
+        self.edge_mouse = None if self.edge==OFF else EdgeMouse(self)
+        if save:
+            self.save_settings()
+            if self._ui:
+                self._ui.invalidate()
+
+    def bind_window(self):
+        root = self.root
+        try:
+            root.iconbitmap(default=reader_icon())
+        except tk.TclError:
+            pass
+        root.protocol("WM_DELETE_WINDOW", self.minimize_to_background)
+        root.bind("<Map>", self.window_visibility, add="+")
+        root.bind("<Unmap>", self.window_visibility, add="+")
+        for key in ("<Left>", "<Prior>", "<Shift-space>"):
+            root.bind(key, self.key_previous)
+        for key in ("<Right>", "<Next>", "<space>"):
+            root.bind(key, self.key_next)
+        root.bind("<Control-g>", self.focus_chapter)
+        root.bind("<Home>", lambda e:self.first() if self.reading_keys() else None)
+        root.bind("<Control-o>",self.open_dialog)
+
+    def update_menu(self):
+        import reader_update
+        reader_update.menu(self)
+
+    def daily_update(self):
+        if self.update_timer is not None:
+            self.root.after_cancel(self.update_timer)
+            self.update_timer=None
+        if self.auto_updates and not self.closing:
+            import reader_update
+            reader_update.check(self, automatic=True)
+            self.update_timer=self.root.after(3600000,self.daily_update)
 
     def ensure_ui(self):
         if self._ui is None:
+            self.root.loadtk()
+            if self.defer_catalog:
+                self.local_themes = catalog(APP_DIR)
+                self.defer_catalog = False
+                self.update_theme_choices()
             from desktop_ui import Desktop
             self._ui = Desktop(self, DEFAULT_THEME, PALETTES, FONT_SIZES, SCROLL_STEPS)
             self._ui.connected(*self.connection)
@@ -513,7 +722,7 @@ class Reader:
             self._ui.connected(state,message)
 
     def change_delta(self):
-        self.save_progress()
+        self.save_settings()
         if self.autosend and not (self.music or self.dashboard):
             self.retry_sd()
 
@@ -543,6 +752,7 @@ class Reader:
             self.reading_light = value
         else:
             self.full_light = value
+        self.setting_notice=True
         self.schedule_save()
         # Coalesce slider movements without stalling long drags or the USB stream.
         if self.light_job is None and not self.screen_off:
@@ -560,13 +770,15 @@ class Reader:
 
     def set_exit_policy(self, action):
         self.exit_off = action == "直接息屏"
-        self.save_progress()
+        self.save_settings()
         if self._ui is not None:
             self._ui.invalidate()
 
     def toggle_power(self):
         if self.closing or self.standby:
             return
+        if self.edge_mouse:
+            self.edge_mouse.leave(restore=False)
         self.manual_off = not self.manual_off
         self.pending = self.image = self.thumb = None
         self.preview_due = 0
@@ -591,12 +803,14 @@ class Reader:
 
     def toggle_standby(self):
         self.session_changed(self.desktop.session_locked is True)
-        self.save_progress()
+        self.save_settings()
         if self._ui is not None:
             self._ui.invalidate()
 
     def session_changed(self,locked):
         standby=locked and (self.lock_animation.get() or self.lock_off)
+        if locked and self.edge_mouse:
+            self.edge_mouse.leave(warp=False,restore=not standby)
         if self.closing or self.standby==standby:
             return
         self.standby=standby
@@ -617,6 +831,8 @@ class Reader:
             self.save_progress()
 
     def panel_changed(self,arrived):
+        if not arrived and getattr(self,"health",None):
+            self.health.lost("系统报告设备移除")
         if getattr(self,"card_inventory",None) is not None or getattr(self,"card_job",None) is not None:
             self.card_epoch += 1
             self.card_inventory = None
@@ -639,7 +855,7 @@ class Reader:
         self.backend = self.encoder_choice.get()
         self.video_failed = False
         self.encoder_fallback = self.loop_failed = False
-        self.save_progress()
+        self.save_settings()
         if self.music:
             self.compose()
 
@@ -663,7 +879,7 @@ class Reader:
         self.alert = ""
         self.watch = Watch()
         self.schedule_status()
-        self.save_progress()
+        self.save_settings()
         self.compose()
 
     def show_status(self):
@@ -746,6 +962,7 @@ class Reader:
         self.ui.import_notice(notice)
 
     def open_dialog(self, _event=None):
+        self.root.loadtk()
         filename = filedialog.askopenfilename(filetypes=[("小说", "*.txt *.epub"), ("EPUB 电子书","*.epub"), ("TXT 小说", "*.txt")])
         if filename:
             try:
@@ -772,6 +989,9 @@ class Reader:
         if self.fullscreen and not self.music and not self.dashboard and (self.theme_source() or ("",))[0] in ("sd","loop"):
             self.note.set("小屏独立播放时无法导出预览。")
             return
+        if not self.preview_allowed():
+            self.note.set("请先展开预览并将画面滚回窗口。")
+            return
         if self.image is None:
             self.compose()
         if self.image is None:
@@ -784,6 +1004,7 @@ class Reader:
                 wire_image(self.image, self.output_flip()).save(destination, "JPEG", quality=96,
                                                             subsampling=0, optimize=True)
                 self.note.set("已导出 JPG。可在 TURZX 设备管理中上传到 SD 卡。")
+                self.ui.saved("预览图片已保存")
             except OSError as exc:
                 self.note.set(f"导出失败：{exc}")
 
@@ -798,7 +1019,8 @@ class Reader:
 
     def commit_shelf(self,updated):
         # A failed replace must leave the live book, index and hotkeys untouched.
-        write_state(updated)
+        if write_state(updated) is False:
+            self.health.config_event("书架已保存，备份更新失败")
         self.state=updated
         bookshelf.thumbnail.cache_clear()
         if self._ui is not None:
@@ -932,6 +1154,10 @@ class Reader:
                 and line_history[-1] == restored[-1]):
             self.history = line_history
             self.legacy_history = restored[:-1]
+            # Pre-switch histories may contain rows previously wrapped with
+            # compact marks. Preserve the current cookie and reflow older rows.
+            if isinstance(entry.get("layout"),dict) and "enhanced" not in entry["layout"]:
+                self.reflow_history()
         else:
             self.history = [restored[-1]]
             self.legacy_history = restored[:-1]
@@ -984,7 +1210,7 @@ class Reader:
         self.cached_lines=None
         if not self.page_deferred:
             self.refresh()
-        self.save_progress()
+        self.save_settings()
 
     def start_chapter_scan(self, path, encoding, signature):
         clean=self.style.clean
@@ -1064,7 +1290,23 @@ class Reader:
 
     def window_visibility(self, event):
         if event.widget is self.root and not self.closing:
-            self.root.after_idle(self.sync_chapter_key)
+            self.root.after_idle(self.sync_window_visibility)
+
+    def sync_window_visibility(self):
+        if self.closing:
+            return
+        self.sync_chapter_key()
+        # Native minimize and Win+D bypass the tray close handler.
+        if self._ui is None:
+            return
+        if self.root.state() in ("withdrawn","iconic"):
+            if self._ui.board is not None:
+                self._ui.release()
+                self.preview_dial = None
+                reading_page.cache_clear()
+        elif self._ui.board is None:
+            self.preview_due = 0
+            self._ui.invalidate()
 
     def sync_chapter_key(self):
         if self.closing:
@@ -1083,6 +1325,8 @@ class Reader:
     def open_chapter(self):
         if self.closing:
             return
+        if self.edge_mouse:
+            self.edge_mouse.leave()
         if self.tray_search:
             self.tray_search.focus()
         elif self.root.grab_current() is not None:
@@ -1094,6 +1338,7 @@ class Reader:
         elif not self.path:
             self.open_dialog()
         else:
+            self.root.loadtk()
             from desktop_ui import TrayChapter
             if self.chapter_key is None:
                 self.start_chapter_scan(self.path, self.encoding, tuple(self.signature))
@@ -1124,6 +1369,8 @@ class Reader:
 
     @staticmethod
     def parse_hotkeys(keys):
+        if not all(isinstance(k,str) for k in keys):
+            raise ValueError("快捷键格式错误")
         codes = tuple(map(hotkeys.parse, keys))
         if len(codes) != 3 or len(set(codes)) != 3:
             raise ValueError("三个快捷键须各不相同。")
@@ -1201,7 +1448,7 @@ class Reader:
         self.hotkey_pair = updated
         self.cancel_hotkey_retry()
         self.hotkey_error = ""
-        self.save_progress()
+        self.save_settings()
 
     def reading_keys(self):
         return not self.screen_off and self.path and not self.fullscreen and not self.ui.view and not self.ui.chapter.editing()
@@ -1220,16 +1467,18 @@ class Reader:
         size=self.layout_size
         style=self.style
         first="　　" if style.smart else ""
-        text=first+"远山浮在薄雾里，白帆顺着江水缓缓向前。岸边的灯一盏一盏亮了起来。"
+        text=first+"“快看，船来了！”远山浮在薄雾里，白帆顺着江水缓缓向前。"
         lines=[]
+        soft=[]
         pos=0
         while pos<len(text) and len(lines)<3:
             line,pos=break_line(text,pos,size,style)
             lines.append(line)
+            soft.append(pos<len(text))
         top=(HEIGHT-(visible_lines(size,style)-1)*style.pitch(size)-size)//2
         count=2 if size+style.pitch(size)<=104 else 1
         y=max(0,top-(116-size-(count-1)*style.pitch(size))//2)
-        return reading_page(tuple(lines[:count]),size,self.palette.get(),style).crop((0,y,PANE,y+116))
+        return reading_page(tuple(lines[:count]),size,self.palette.get(),style,soft=tuple(soft[:count])).crop((0,y,PANE,y+116))
 
     def change_layout(self,**changes):
         new=rt.Layout.load({**self.style.save(),**changes})
@@ -1266,7 +1515,7 @@ class Reader:
 
     def progress_changed(self):
         self.update_progress()
-        self.save_progress()
+        self.save_settings()
         if not self.fullscreen:
             self.compose()
 
@@ -1278,7 +1527,7 @@ class Reader:
             self.reflow_history()
             self.layout_size = size
         self.refresh()
-        self.save_progress()
+        self.save_settings()
 
     def first(self, _event=None):
         if self.path:
@@ -1336,10 +1585,12 @@ class Reader:
             cached = getattr(self,"cached_lines",None)
             i = cached[2].index(offset) if cached and cached[0]==key and offset in cached[2] else -1
             if i<0 or i+limit>len(cached[2]):
-                text, positions = read_lines(path,self.encoding,offset,self.layout_size,limit+2*shown,self.style,self.skips,self.chapter_rule)
-                self.cached_lines = (key,text,positions)
+                soft = []
+                text, positions = read_lines(path,self.encoding,offset,self.layout_size,limit+2*shown,
+                                             self.style,self.skips,self.chapter_rule,soft=soft)
+                self.cached_lines = (key,text,positions,soft)
                 i = 0
-            _, text, positions = self.cached_lines
+            _, text, positions, soft = self.cached_lines
             lines, offsets = text[i:i+limit], positions[i:i+limit]
         except (OSError, ValueError) as exc:
             self.forward_offsets = []
@@ -1348,6 +1599,7 @@ class Reader:
             return
         if offsets:
             self.history[-1]=offsets[0]
+        self.soft = tuple(soft[i:i+shown])
         self.lines = lines[:shown] or ["文件没有正文。"]
         self.forward_offsets = offsets[1:1 + max(0, len(offsets) - shown)]
         self.update_progress()
@@ -1359,6 +1611,7 @@ class Reader:
             "finished":bool(lines) and not self.forward_offsets,
         }
         self.schedule_save()
+        self.last_turn=time.monotonic()
         self.compose()
 
     def theme_source(self):
@@ -1391,13 +1644,13 @@ class Reader:
         return self.theme_flip.get() if self.fullscreen else self.flip.get()
 
     def apply_theme_flip(self):
-        self.save_progress()
+        self.save_settings()
         if self.fullscreen:
             self.select_screen_mode(True, music=self.music, dashboard=self.dashboard)
 
     def select_full_theme(self, _event=None):
         if self.screen_mode=="fullscreen":
-            self.save_progress()
+            self.save_settings()
         self.image = self.thumb = None
         if self._ui is not None:self._ui.preview()
         self.preview_due = 0
@@ -1446,6 +1699,7 @@ class Reader:
         except (OSError,ValueError) as error:
             messagebox.showwarning("保存唱片失败",str(error))
             return
+        if self._ui is not None:self._ui.saved("唱片已保存到 SD 卡")
         if name not in self.card_themes:
             self.card_themes+= (name,)
         self.update_theme_choices()
@@ -1590,9 +1844,9 @@ class Reader:
         if self._ui is not None and self._ui.view in ("library","movies"):
             self._ui.invalidate()
 
-    def read_card_themes(self):
+    def read_card_themes(self, reuse=False):
         if self.card_job is None:
-            self.start_card_work(None)
+            self.start_card_work(None,reuse=reuse)
 
     def play_card_video(self,item):
         if (self.card_job is not None or not self.card_inventory or
@@ -1616,15 +1870,15 @@ class Reader:
                 and not self.standby and self._ui and self._ui.view=="library"):
             self.start_card_work(item)
 
-    def start_card_work(self,item):
+    def start_card_work(self,item,*,reuse=False):
         self.card_message = "正在核对并删除…" if item else "正在读取小屏 SD 卡…"
         epoch = self.card_epoch
         extras = tuple(s[len(CARD_PREFIX):] for s in self.theme_names if s.startswith(CARD_PREFIX))
-        self.card_job = self.executor.submit(self.card_work,epoch,self.card_inventory,item,extras)
+        self.card_job = self.executor.submit(self.card_work,epoch,self.card_inventory,item,extras,reuse)
         self.refresh_card_view()
         self.root.after(70,self.finish_card_themes,epoch,item)
 
-    def card_work(self,epoch,card,item,extras):
+    def card_work(self,epoch,card,item,extras,reuse=False):
         def cancelled():
             return self.closing or self.card_epoch!=epoch or self.standby
         try:
@@ -1633,7 +1887,9 @@ class Reader:
                     raise ValueError("已取消删除，请刷新。")
                 self.stop_video()
                 self.card_catalog.remove(card,item,self.player,cancelled)
-            return self.card_catalog.scan(self.player,extras)
+            if reuse and item is None:
+                return self.card_catalog.browse(self.player,extras,epoch)
+            return self.card_catalog.scan(self.player,extras,epoch=epoch)
         finally:
             if self.parked:
                 close_session()
@@ -1673,10 +1929,27 @@ class Reader:
         if item and self.autosend and not self.screen_off:
             self.compose()
 
+    def preview_allowed(self):
+        if not getattr(self,"_ui",None) or not self.preview_visible or self.root.state() in ("iconic","withdrawn"):
+            return False
+        return self._ui.preview_in_view()
+
     def draw_preview(self, image):
-        self.image = image
-        self.ui.preview()
-        self.preview_due = time.monotonic() + (.2 if self.music and not self.economical else 1.0)
+        # Only the Tk thread owns the full-size export image and desktop photo.
+        if isinstance(image,tuple):
+            pane,key=image
+            if self.image is None or self.preview_dial!=key:
+                self.preview_due=0
+                return
+            x=MIRROR_WIDTH if key[0]=="右侧" else 0
+            self.image.paste(pane,(x,0))
+            self.ui.preview(pane,x)
+        else:
+            self.image=image
+            self.preview_dial=image.info.get("reader_dial")
+            self.ui.preview()
+        self.preview_last=time.monotonic()
+        self.preview_due=self.preview_last+(.45 if self.music and not self.economical else 1.0)
 
     def ai_visible(self):
         if self.music or getattr(self,"dashboard",False):
@@ -1690,10 +1963,11 @@ class Reader:
         lyrics = self.full_player.lyrics
         if lyrics.source() == source:
             lyrics.adjust(source, delta)
+            self.setting_notice=True
             self.schedule_save()
             self.preview_due = 0
         if self._ui is not None:
-            self._ui.invalidate()
+            self._ui.invalidate_controls()
 
     def lyric_directory(self):
         lyrics = self.full_player.lyrics
@@ -1701,14 +1975,14 @@ class Reader:
                                        initialdir=lyrics.folder or str(Path.home()/"Music"))
         if path:
             lyrics.folder = path
-            self.save_progress()
+            self.save_settings()
             self._ui.invalidate()
 
     def toggle_cloud_lyrics(self):
         lyrics = self.full_player.lyrics
         lyrics.cloud_enabled = not lyrics.cloud_enabled
-        self.save_progress()
-        self._ui.invalidate()
+        self.save_settings()
+        self._ui.invalidate_controls()
 
     def align_clock(self):
         from tkinter import simpledialog
@@ -1723,7 +1997,7 @@ class Reader:
         match = re.fullmatch(r"(\d{1,3})[:：]([0-5]?\d)", text.strip())
         if not match or not lyrics.synchronize(track, int(match[1])*60+int(match[2])):
             messagebox.showwarning("未对齐", "请核对当前曲目和分秒，时间需在歌曲时长以内。", parent=self.root)
-        self._ui.invalidate()
+        self._ui.invalidate_controls()
 
     def change_header(self, fullscreen, ai_selected):
         words,ai = ((self.fullscreen_lyrics,self.fullscreen_ai) if fullscreen
@@ -1732,7 +2006,7 @@ class Reader:
         if selected.get():
             other.set(False)
         self.schedule_status()
-        self.save_progress()
+        self.save_settings()
         if self.fullscreen==fullscreen and not self.music and not self.dashboard:
             self.compose()
 
@@ -1758,9 +2032,31 @@ class Reader:
         if periodic and self.future is not None:
             return
         now = time.monotonic()
-        visible = self.root.state() not in ("iconic", "withdrawn") and not getattr(getattr(self,"_ui",None),"view",None)
-        preview = visible and (not periodic or (now>=self.preview_due and not self.economical))
+        # Never throttle the display worker or playback clock with desktop work.
+        visible=self.preview_allowed()
+        # Page turns already sample the instruments and submit the new foreground.
+        # A paced H.264 loop has its own clock: avoid a competing background PNG
+        # immediately before the next turn, but never skip lyrics or legacy pumps.
+        if (periodic and not self.fullscreen and self.refresh_interval==500
+                and now-getattr(self,"last_turn",0)<.60 and not self.reading_lyrics.get()
+                and not self.reading_ai.get() and not self.edge_mouse
+                and isinstance(self.player.stream,sd_theme.PacedStream)
+                and (not visible or self.image is not None and self.preview_due)):
+            return
+        preview=visible and (not periodic or self.image is None or
+                            (now>=self.preview_due and not self.economical))
+        if preview and not periodic and self.image is not None and not self.economical and now-self.preview_last<.12:
+            self.preview_due=0
+            preview=False
+        soft = getattr(self,"soft",()) if self.lines and not self.fullscreen else ()
         values = (tuple(self.lines), int(self.size.get()), self.palette.get(), self.side.get())
+        if self.edge_mouse and self.edge_mouse.point:
+            pointer = (*self.edge_mouse.point,self.screen_mode,self.brightness())
+            self.frame = ScreenOutput(values,self.fullscreen,self.output_flip(),0,("pointer",None),False,
+                                      style=self.style,progress=self.progress_value,pointer=pointer,soft=soft)
+            if self.autosend:
+                self.queue_frame()
+            return
         frame = int(now * theme_panel.FPS)
         source = (self.theme_source() or ("builtin", None)) if self.fullscreen else None
         if getattr(self,"dashboard",False):
@@ -1772,11 +2068,12 @@ class Reader:
         style=getattr(self,"style",rt.DEFAULT)
         progress=None if self.fullscreen else self.progress_value
         self.frame = ScreenOutput(values,self.fullscreen,self.output_flip(),frame,source,preview,
-                                  bool(lyrics.get() and not ai_pair),ai_pair=ai_pair,delta=self.delta.get(),style=style,progress=progress)
+                                  bool(lyrics.get() and not ai_pair),ai_pair=ai_pair,delta=self.delta.get(),style=style,progress=progress,soft=soft,
+                                  preview_dial=self.preview_dial if preview and self.image is not None else None)
         if self.autosend:
             self.queue_frame()
         elif preview and not self.fullscreen:
-            self.draw_preview(render(*values, self.dial_shown, frame,style=style,progress=progress))
+            self.draw_preview(render(*values, self.dial_shown, frame,style=style,progress=progress,soft=soft))
 
     def toggle_output(self):
         if self.autosend:
@@ -1795,6 +2092,8 @@ class Reader:
         self.select_screen_mode(not self.fullscreen)
 
     def select_screen_mode(self, fullscreen, *, music=False, dashboard=False):
+        if self.edge_mouse:
+            self.edge_mouse.leave(restore=False)
         if not fullscreen and not self.path:
             self.note.set("请先打开 TXT 或 EPUB 文件。")
             return
@@ -1823,6 +2122,12 @@ class Reader:
             mode = "music"
             self.note.set("正在切换到音乐模式…")
         if self.screen_mode != mode:
+            if self.screen_mode == "reading":
+                rt.release_fonts()
+                self.cached_lines=None
+            self.preview_due=self.preview_last=0.
+            self.preview_dial=self.image=self.thumb=None
+            self.music_info=None
             self.screen_mode = mode
             self.save_progress()
         if getattr(self,"_ui",None):self._ui.changed(mode)
@@ -1845,6 +2150,7 @@ class Reader:
         self.select_screen_mode(self.fullscreen or not self.path, music=self.music, dashboard=self.dashboard)
 
     def reset_device(self):
+        self.pointer_panel = None
         self.applied_light = None
         self.player.retry()
         self.stop_audio()
@@ -1916,8 +2222,9 @@ class Reader:
             return Playback("黑胶唱片 · 正在准备循环",image,100)
         self.static_key=None
         def encode():
-            return encode_overlay(render_music(view,details,frame.notice,foreground=True),frame.flip)
-        overlay=(view[5],round(view[3],1),view[4],details[2:] if details else (),frame.notice)
+            image = render_music(view,details,frame.notice,foreground=True)
+            return self.full_player.layers.strips.encode(image,frame.flip,encode_overlay)
+        overlay=(view[5],progress_pixels(view[3],view[4]),details[2:] if details else (),frame.notice)
         result=self.player.present(clip,overlay,encode,fps=FPS)
         if not result:
             return None
@@ -1938,6 +2245,8 @@ class Reader:
             self.encoder_fallback = self.loop_failed = False
             self.static_key = None
             release_music()
+            self.full_player.layers.clear()
+            self.full_player.lyrics.disable()
             theme_panel.lyric_mask.cache_clear()
             theme_panel.prefix_width.cache_clear()
 
@@ -2076,6 +2385,26 @@ class Reader:
         return Playback("黑胶唱片 · "+label,image if frame.preview else None,125)
 
     def send_current_frame(self, frame):
+        if frame.source == ("pointer",None):
+            from pointer_panel import Panel
+            if self.pointer_panel is None:
+                self.pointer_panel = Panel()
+                self.stop_video()
+                self.static_key = self.full_player.last_key = self.full_player.last_digest = None
+                # A paced background is already pumping in a separate worker.
+                # Standalone SD playback or differential video must be resumed
+                # on exit because the firmware drops them on a foreground write.
+                if not isinstance(self.player.stream,sd_theme.PacedStream):
+                    self.player.suspend()
+            self.player.update_overlay(frame,lambda:self.pointer_panel.encode(frame,reading_page))
+            self.took_screen = True
+            return Playback("鼠标穿屏",interval=500)
+        if self.pointer_panel is not None:
+            self.pointer_panel = None
+            # A standalone USB loop uses this marker to clear the temporary
+            # overlay and restart its video. Static modes have no such reset.
+            if self.player.stream is None:
+                self.player.overlay_key = None
         if frame.source and frame.source[0] in ("sd","loop"):
             if self.full_player.key != (frame.source,frame.flip):
                 self.stop_audio()
@@ -2110,6 +2439,9 @@ class Reader:
             if self.full_player.key is None:
                 reading_page.cache_clear()
             result = self.full_player.present(frame.source, frame.flip, metrics, frame.animation, frame.preview, frame.lyrics, frame.notice,frame.ai_pair,delta)
+            if isinstance(self.sensors,Sensors) and self.sensors.period != self.full_player.period:
+                self.sensors.period = self.full_player.period
+                self.sensors.due = 0
             if frame.ai_pair:
                 result.status += " · AI 状态"
             elif self.full_player.caption:
@@ -2117,11 +2449,18 @@ class Reader:
         else:
             if self.full_player.key is not None:
                 self.full_player.reset()
+                self.full_player.group=None
+                if isinstance(self.sensors,Sensors):
+                    if self.sensors.zone is not None:
+                        self.sensors.zone.close()
+                        self.sensors.zone=None
+                    self.sensors.full_monitor=None
+                theme_panel.clear_background()
             side = frame.values[3]
             asset = sd_theme.native_clip(sd_theme.READ_RIGHT if side == "右侧" else sd_theme.READ_LEFT, frame.flip)
             caption = self.full_player.lyrics.current() if frame.lyrics else frame.ai_pair
-            options=dict(style=frame.style,progress=frame.progress)
-            book=(*frame.values,frame.style,frame.progress)
+            options=dict(style=frame.style,progress=frame.progress,soft=frame.soft)
+            book=(*frame.values,frame.style,frame.progress,frame.soft)
             key = book, reading_metrics(metrics, caption), caption, frame.notice
 
             def overlay():
@@ -2136,7 +2475,14 @@ class Reader:
 
             native = self.player.present(asset, key, overlay, fps=32,delta=delta)
             if native:
-                image = render(*frame.values, metrics, 0, lyrics=caption, notice=frame.notice,**options) if frame.preview else None
+                image=None
+                if frame.preview:
+                    dial=(side,key[1],caption,frame.notice)
+                    if frame.preview_dial==dial:
+                        image=(reading_page(*book[:3],*book[4:]),dial)
+                    else:
+                        image=render(*frame.values,metrics,0,lyrics=caption,notice=frame.notice,**options)
+                        image.info["reader_dial"]=dial
                 result = Playback(native[0], image, native[1])
             else:
                 self.player.suspend()
@@ -2158,6 +2504,9 @@ class Reader:
         elif self.future.done():
             self.root.after_cancel(self.send_job)
             self.check_send()
+        elif not self.fullscreen:
+            self.root.after_cancel(self.send_job)
+            self.send_job=self.root.after(5,self.check_send)
 
     def apply_light(self, level):
         # Only called on the single display executor or after it has stopped.
@@ -2191,6 +2540,7 @@ class Reader:
 
     def send_display(self, frame, level):
         if frame.source == ("off",None):
+            self.pointer_panel = None
             return self.park_display()
         # Publish the fresh foreground before waking a previously dark panel.
         result = self.send_current_frame(frame)
@@ -2211,6 +2561,8 @@ class Reader:
             return
         output = self.future
         error = output.exception()
+        if isinstance(error,DeviceUnavailable) and getattr(self,"health",None):
+            self.health.lost("设备通信中断")
         self.future = None
         if self.reset_requested:
             self.reset_requested = False
@@ -2219,14 +2571,16 @@ class Reader:
             return
         result = output.result() if error is None else None
         if result is not None and result.preview is not None:
-            if self.root.state() in ("iconic", "withdrawn"):
-                # A render already in flight may finish after the Unmap event.
+            if not self.preview_allowed():
+                # A render already in flight may finish after the preview is hidden.
                 theme_panel.preview_art.cache_clear()
                 reading_page.cache_clear()
             elif self.pending is None:
                 self.draw_preview(result.preview)
         if self.autosend and error:
             self.autosend = False
+            if self.edge_mouse:
+                self.edge_mouse.leave(restore=False)
             self.executor.submit(self.reset_device)
             self.full_player.lyrics.disable()
             self.pending = None
@@ -2239,6 +2593,8 @@ class Reader:
                 delay=min(8000,400*2**min(self.retries-1,5))
                 self.reconnect_job=self.root.after(delay,self.reconnect)
         elif self.autosend:
+            if getattr(self,"health",None) and self.resume_job is None:
+                self.health.success()
             self.connection_changed("online",result.status)
             self.retries = 0
             self.absent_since=None
@@ -2251,6 +2607,8 @@ class Reader:
                 self.refresh_interval=200
             if self.pending is not None:
                 self.start_send()
+            elif self.edge_mouse and self.edge_mouse.point:
+                self.note.set("鼠标穿屏中 · 右键或 Esc 返回电脑")
             elif self.screen_off is True:
                 self.parked = True
                 if self._ui is not None and not self.standby:
@@ -2270,7 +2628,7 @@ class Reader:
                 if info != self.music_info:
                     self.music_info = info
                     if self._ui is not None and not self._ui.view:
-                        self._ui.invalidate()
+                        self._ui.invalidate_controls()
                 note = self.hotkey_error or result.status + "。End 返回上一模式。"
                 if self.note.get() != note:
                     self.note.set(note)
@@ -2286,19 +2644,28 @@ class Reader:
                     self.note.set(status)
 
     def prune_cache(self):
+        self.cleanup_job = self.root.after(60_000, self.prune_cache)
+        self.health.sample((self.screen_mode,self.root.state(),self.standby,self.screen_off))
+        now=time.monotonic()
+        if now<getattr(self,"prune_due",0):
+            return
+        self.prune_due=now+6*3600
         from cache_policy import prune
-        self.cleanup_job = self.root.after(6*3600*1000, self.prune_cache)
         self.monitor_pool.submit(prune, APP_DIR/".theme-cache", BOOK_CACHE,
                                  getattr(self,"text_path",None), self.full_player.asset)
 
     def schedule_save(self):
-        # Two seconds of quiet, with a bounded interval during continuous turns.
+        # Save after two quiet seconds, or five seconds of continuous scrolling.
         if self.dirty_since is None:
             self.dirty_since = time.monotonic()
         if self.save_job is not None:
             self.root.after_cancel(self.save_job)
-        delay = min(2000,max(1,int(1000*(15-time.monotonic()+self.dirty_since))))
+        delay = min(2000,max(1,int(1000*(5-time.monotonic()+self.dirty_since))))
         self.save_job = self.root.after(delay,self.save_progress)
+
+    def save_settings(self):
+        self.setting_notice=True
+        self.save_progress()
 
     def save_progress(self):
         if self.save_job is not None:
@@ -2306,6 +2673,10 @@ class Reader:
             self.save_job = None
         self.dirty_since = None
         self.state["_preferences"] = {
+            "mouse_edge":self.edge, "preview_visible":self.preview_visible,
+            "preview_pinned":self.preview_pinned,
+            "desktop_layout":dict(self.desktop_layout),
+            "auto_updates":getattr(self,"auto_updates",False),"last_checked":getattr(self,"last_checked",0),
             "layout":self.style.save(),"chapter_bar":self.progress_mode.get()!="隐藏",
             "progress_mode":self.progress_mode.get(),
             "reading_brightness":self.reading_light, "full_brightness":self.full_light,
@@ -2325,12 +2696,21 @@ class Reader:
             "full_theme": self.full_theme.get(), "screen_mode": self.screen_mode,
             "theme_flip": self.theme_flip.get(), "reading_flip": self.flip.get(),
         }
+        notify=getattr(self,"setting_notice",False)
+        self.setting_notice=False
         try:
-            write_state(self.state)
+            if write_state(self.state) is False:
+                self.health.config_event("主文件已保存，备份更新失败")
         except OSError as error:
+            self.root.loadtk()
             messagebox.showwarning("阅读进度未保存", str(error))
+        else:
+            if notify and self._ui is not None and not self.closing:
+                self._ui.saved("设置已保存")
 
     def show_window(self):
+        if self.edge_mouse:
+            self.edge_mouse.leave()
         self.ensure_ui()
         if self.tray_search:
             self.tray_search.cancel()
@@ -2360,6 +2740,8 @@ class Reader:
         if self.closing:
             return
         self.closing = True
+        if self.edge_mouse:
+            self.edge_mouse.stop()
         self.import_stop.set()
         self.autosend = False
         self.cancel_hotkey_retry()
@@ -2401,20 +2783,26 @@ class Reader:
             self.full_player.reset()
             self.player.retry()
             close_session()
+        if getattr(self,"health",None):
+            self.health.close()
         self.root.destroy()
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-device"]:
         from installation import check_device
         sys.exit(check_device())
+    # Establish physical pixels before any Tk or tray HWND is created.
+    if sys.platform=="win32":
+        import ctypes
+        user32 = ctypes.windll.user32
+        if not hasattr(user32,"SetProcessDpiAwarenessContext") or not user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            user32.SetProcessDPIAware()
     instance = single_instance()
     if instance:
         try:
-            window = tk.Tk()
             order = sys.argv[1:]
             tray_start = "--tray" in order
-            if tray_start:
-                window.withdraw()
+            window = TrayRoot() if tray_start else tk.Tk()
             reader = Reader(window)
             candidate = next((Path(item) for item in order if not item.startswith("--")), None)
             path = candidate or reader.previous_book()
@@ -2431,7 +2819,13 @@ if __name__ == "__main__":
                 reader.select_screen_mode(reader.screen_mode!="reading" or not reader.path,
                     music=reader.screen_mode=="music",dashboard=reader.screen_mode=="ai")
             if tray_start and not reader.desktop.in_tray:
-                window.iconify()
+                reader.show_window()
+            if getattr(sys,"frozen",False):
+                from recovery import guard
+                guard_process=guard(APP_DIR, "--recovered" in order)
             window.mainloop()
         finally:
             close_handle(instance)
+        if reader.pending_install:
+            import reader_update
+            reader_update.launch(reader.pending_install)

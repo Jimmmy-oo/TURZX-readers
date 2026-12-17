@@ -286,6 +286,9 @@ class PacedStream(VideoStream):
         self.error = None
         self.rate = 0.
         self.total = 0
+        self.check_at = 0
+        self.check_interval = 8
+        self.group_limit = self.GROUP
         self.stop_event = threading.Event()
         self.worker = None
         super().__init__(asset, fps)
@@ -321,7 +324,7 @@ class PacedStream(VideoStream):
                     if not unit.startswith(self.AUD):
                         raise ValueError("未找到视频分帧标记")
                     group.append(unit)
-                    if len(group) < self.GROUP:
+                    if len(group) < self.group_limit:
                         continue
                     if not self.deliver(group, due):
                         return
@@ -346,15 +349,33 @@ class PacedStream(VideoStream):
             self.error = (exc.with_traceback(None) if isinstance(exc, (OSError, ValueError))
                           else OSError(f"视频线程停止：{exc}"))
 
+    def feedback(self, depth, delayed):
+        # Vary burst size and polling, not the video clock. Recheck often
+        # under pressure; use frame thresholds even on non-aligned loops.
+        if depth >= 3 or delayed:
+            self.group_limit = 2
+            self.check_interval = 4
+        elif depth <= 1:
+            self.group_limit = self.GROUP
+            self.check_interval = min(32, self.check_interval*2)
+        else:
+            self.check_interval = 8
+        self.check_at = self.total + self.check_interval
+
     def deliver(self, group, due):
         if self.stop_event.wait(max(0, due-time.perf_counter())):
             return False
-        if self.total % 16 == 0 or time.perf_counter()-due > .045:
-            while request(122, status=None, minimum=9)[8] > 3:
+        delayed = time.perf_counter()-due > .045
+        if self.total >= self.check_at or delayed:
+            depth = request(122, status=None, minimum=9)[8]
+            peak = depth
+            while depth > 3:
                 if self.stop_event.wait(.02):
                     return False
                 if time.perf_counter()-due > 1.5:
                     raise OSError("小屏视频队列超时")
+                depth = request(122, status=None, minimum=9)[8]
+            self.feedback(peak, delayed)
         packet = b"".join(group)
         for i in range(0,len(packet),self.block):
             data = packet[i:i+self.block]

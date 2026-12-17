@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from cache_policy import touch
 from chapters import Chapter, ORDINAL, heading_number
 
 
@@ -21,6 +22,7 @@ def chapter_index(folder, path, text, encoding, signature, stop, scan, *, rule=N
             if isinstance(entries,list) and all(isinstance(e,list) and len(e)==3 and
                     type(e[0]) is int and type(e[1]) is int and 0<=e[1]<2**128
                     and isinstance(e[2],str) and len(e[2])<=120 for e in entries):
+                touch(target)
                 return [Chapter(*e) for e in entries]
     except (OSError,ValueError,RecursionError):
         pass
@@ -104,6 +106,7 @@ def epub(folder, path, signature):
     folder.mkdir(parents=True,exist_ok=True)
     target=folder/(key(path,signature,"epub")+".txt")
     if target.is_file() and target.stat().st_size:
+        touch(target)
         return target
     remaining=160*1024**2
     temp=None

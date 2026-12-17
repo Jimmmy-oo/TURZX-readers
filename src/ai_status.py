@@ -1,7 +1,6 @@
 """Read-only local task lifecycle indicators. Never relay task text."""
 import re
 from datetime import datetime
-import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
@@ -19,6 +18,7 @@ LABELS = {"task_started":"执行中", "task_complete":"已完成", "turn_aborted
 
 
 def rows(path, sql):
+    import sqlite3
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=.04)) as db:
         db.execute("pragma query_only=ON")
         db.execute("pragma cache_size=-128")
@@ -104,6 +104,7 @@ class Watch:
         return label("Codex"),label("agy"),0
 
     def scan(self):
+        import sqlite3
         info, notices, snapshot = [], [], []
         now = time.time()
         for name, source in self.sources.items():

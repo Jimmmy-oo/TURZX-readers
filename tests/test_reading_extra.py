@@ -219,3 +219,32 @@ def test_progress_line_pixels():
         for pct,width in [(0.0001,1),(.5,320),(.99999,639),(1.,640)]:
             active=r.reading_page(("海岸",),32,color,progress=pct)
             assert ImageChops.difference(base,active).getbbox()==(0,476,width,479)
+
+
+def test_reading_enhancement_switch(app,tmp_path):
+    a=app
+    p=tmp_path/"book.txt"
+    p.write_text(("清风入夜，江面平静。船头的他问：“还有多远？”\n"*90),encoding="utf8")
+    a.open_book(p)
+    a.change_layout(spacing=1)
+    a.next()
+    pos=a.history[-1]
+    original=a.style
+    lines=list(a.lines)
+    assert not original.enhanced
+    a.ui.open_panel("typography")
+    for enabled in (True,False):
+        a.ui.p=ui.Painter()
+        a.ui.targets=[]
+        a.ui.management()
+        a.ui.scale=1
+        a.ui.ox=a.ui.oy=0
+        index=a.ui.find(type("Point",(),dict(x=863,y=374)))
+        assert index>=0
+        a.ui.targets[index][-1]()
+        assert a.style.enhanced is enabled and a.history[-1]==pos
+        assert a.style.save()==dict(original.save(),enhanced=enabled)
+        assert (a.lines!=lines) is enabled
+        saved=json.loads(r.STATE.read_text("utf8"))
+        assert rt.Layout.load(saved["_preferences"]["layout"])==a.style
+        assert saved[str(p)]["history"][-1]==pos

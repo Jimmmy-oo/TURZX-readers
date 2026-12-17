@@ -8,7 +8,7 @@ import time
 
 from sd_theme import request, CHUNK_SIZE
 from turzx_usb import _transfer, clear_overlay
-from vendor_theme import find_ffmpeg, ffmpeg_prefix
+
 
 FPS = 32
 AUD = b"\0\0\0\1\x09"
@@ -57,10 +57,13 @@ def settings(backend, gop):
 
 def seekable(root, asset, cache):
     """Annex B by itself cannot seek at EOF. Remux once without re-encoding."""
+    from vendor_theme import find_ffmpeg, ffmpeg_prefix
     from sd_theme import video_name
     cache.mkdir(exist_ok=True, parents=True)
     dest = cache/(video_name(asset)+".mp4")
     if dest.is_file() and dest.stat().st_size:
+        from cache_policy import touch
+        touch(dest)
         return dest
     temp = dest.with_suffix(".part")
     try:
@@ -104,6 +107,7 @@ class Encoder:
             inputs = ["-f","rawvideo","-pix_fmt","rgb24","-s","1920x480",
                       "-framerate",str(FPS),"-i","pipe:0","-an","-vf","format="+colors+","+rotate]
         self.backend = backend
+        from vendor_theme import find_ffmpeg, ffmpeg_prefix
         self.proc = subprocess.Popen([
             *ffmpeg_prefix(find_ffmpeg(root)), *inputs,
             *codec, "-pix_fmt",colors,"-profile:v","baseline","-maxrate","2400k" if background else "4000k","-bufsize","2000k",

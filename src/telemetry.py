@@ -39,6 +39,19 @@ class Readings:
     gpu_mhz: int | None = None
     gpu_watts: float | None = None
     extra: ExtraReadings | None = None
+    core_temps: tuple = ()
+    cpu_watts: float | None = None
+    ec_cpu: int | None = None
+
+    @property
+    def cpu_temp(self):
+        if self.ec_cpu is not None:
+            return self.ec_cpu
+        return self.core_max
+
+    @property
+    def core_max(self):
+        return max((t for t in self.core_temps if t is not None), default=None)
 
 def function(library, name, *arguments):
     target = getattr(library, name)
@@ -52,6 +65,8 @@ def _nvml():
 
 
 class Sensors:
+    period = 1
+    zone = None
     def __init__(self, cpu):
         self.cpu = cpu
         self.full_monitor = None
@@ -92,7 +107,7 @@ class Sensors:
         now = monotonic()
         if now < self.due and full == self.last_full:
             return self.readings
-        self.due, self.last_full = now + 1, full
+        self.due, self.last_full = now + (self.period if full else 1), full
         cpu = self.cpu.sample()
         memory = MemoryStatus(length=C.sizeof(MemoryStatus))
         ram = used = total = None
@@ -120,15 +135,24 @@ class Sensors:
                     mhz = clock.value
                 if self.watts and self.watts(self.gpu, C.byref(power)) == 0:
                     watts = round(power.value / 1000, 1)
+        temps, cpu_watts, ec = (), None, None
         if full:
+            import cpu_temperature
+            if self.zone is None:
+                self.zone = cpu_temperature.CpuZone()
+            ec = self.zone.sample()
+            temps, cpu_watts = cpu_temperature.sample()
             if self.full_monitor is None:
                 self.full_monitor = FullMonitor()
             extra = self.full_monitor.sample()
         self.readings = Readings(cpu, ram, used, total, gpu, degrees, vram_used, vram_total,
-                                 self.gpu_name, mhz, watts, extra)
+                                 self.gpu_name, mhz, watts, extra, temps, cpu_watts, ec)
         return self.readings
 
     def close(self):
+        if self.zone:
+            self.zone.close()
+            self.zone = None
         if self.shutdown:
             self.shutdown()
             self.shutdown = None

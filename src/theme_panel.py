@@ -18,6 +18,9 @@ NAME = "魅蓝 CN"
 FPS = 6
 ASSET = Path(__file__).with_name("blue-theme.webp")
 FULL_ASSET = Path(__file__).with_name("blue-theme-full.webp")
+if not FULL_ASSET.exists() and (FULL_ASSET.parent.parent / "_internal" / FULL_ASSET.name).is_file():
+    FULL_ASSET = FULL_ASSET.parent.parent / "_internal" / FULL_ASSET.name
+    ASSET = FULL_ASSET.with_name(ASSET.name)
 FONT_DIR = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
 
 _video_lock = Lock()
@@ -107,7 +110,7 @@ def gauge_label(draw, x, y, value, size, bold, anchor, ink, navy, stroke=1):
         draw.bitmap((x+left,y+top), mask, fill=color)
 
 
-def draw_dial(image, left, width, metrics=None, frame=0, *, background=True, lyrics=None):
+def draw_dial(image, left, width, metrics=None, frame=0, *, background=True, lyrics=None, group=None):
     metrics = metrics or Readings()
     if background:
         with _video_lock:
@@ -126,18 +129,21 @@ def draw_dial(image, left, width, metrics=None, frame=0, *, background=True, lyr
     for x, y, label, value in ((226, 233, "内存", metrics.ram),
                                (640, 235, "CPU", metrics.cpu),
                                (1049, 231, "GPU", metrics.gpu)):
-        gauge_label(draw, left+x, y, percent(value), 56, True, "mm", white, navy, 2)
-        gauge_label(draw, left+x, y+48, label, 19, False, "mm", cyan, navy)
-    arc = (left + 956, 148, left + 1140, 332)
-    if metrics.gpu:
-        draw.arc(arc, start=100, end=100 + 330 * metrics.gpu / 100, fill="#a91ecc", width=6)
-    if frame is not None:
+        pen, dx, dy = group(label, label+" 占用", draw) if group else (draw, 0, 0)
+        if pen:
+            gauge_label(pen, left+x+dx, y+dy, percent(value), 56, True, "mm", white, navy, 2)
+            gauge_label(pen, left+x+dx, y+48+dy, label, 19, False, "mm", cyan, navy)
+    pen, dx, dy = group("arc", "GPU 圆弧", draw) if group else (draw, 0, 0)
+    arc = (left + 956+dx, 148+dy, left + 1140+dx, 332+dy)
+    if metrics.gpu and pen:
+        pen.arc(arc, start=100, end=100 + 330 * metrics.gpu / 100, fill="#a91ecc", width=6)
+    if frame is not None and pen:
         angle = (frame * 9) % 360
-        draw.arc(arc, start=angle, end=angle + 26, fill="#5ceefa", width=5)
+        pen.arc(arc, start=angle, end=angle + 26, fill="#5ceefa", width=5)
 
     gpu_name = metrics.gpu_name.removeprefix("NVIDIA GeForce ") if metrics.gpu_name else "GPU"
     if width == 1920:
-        draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics)
+        draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics, group)
         return
     if lyrics:
         current, upcoming, sung = lyrics
@@ -204,21 +210,27 @@ def lyric_text(draw, center, width, value, color, sung=0, *, top=40, size=28):
             draw.bitmap((x, top), mask.crop((0, 0, cut, height)), fill="#24efff")
 
 
-def draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics=None):
+def draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics=None, group=None):
     extra = metrics.extra or ExtraReadings()
 
     def text(x, y, value, size=20, *, bold=False, ink=cyan, anchor="lt"):
-        gauge_label(draw, x, y, value, size, bold, anchor, ink, navy)
+        pen, dx, dy = group(f"{x},{y}", value, draw) if group else (draw, 0, 0)
+        if pen:
+            gauge_label(pen, x+dx, y+dy, value, size, bold, anchor, ink, navy)
 
     def meter(label, value, x, y, bar_x, width=170):
-        text(x, y, label, 16, bold=True)
-        draw.rounded_rectangle((bar_x, y + 1, bar_x + width, y + 14), 3,
+        pen, dx, dy = group(label, label+" 进度条", draw) if group else (draw, 0, 0)
+        if not pen:
+            return
+        x, y, bar_x = x+dx, y+dy, bar_x+dx
+        gauge_label(pen,x,y,label,16,True,"lt",cyan,navy)
+        pen.rounded_rectangle((bar_x, y + 1, bar_x + width, y + 14), 3,
                                fill="#112641", outline="#39728a")
-        text(bar_x + width + 5, y, percent(value), 13)
+        gauge_label(pen,bar_x+width+5,y,percent(value),13,False,"lt",cyan,navy)
         if value is not None:
             fill = round((width - 4) * max(0, min(100, value)) / 100)
             if fill > 0:
-                draw.rectangle((bar_x + 2, y + 4, bar_x + 1 + fill, y + 11), fill="#50e5f6")
+                pen.rectangle((bar_x + 2, y + 4, bar_x + 1 + fill, y + 11), fill="#50e5f6")
 
     if lyrics:
         current, upcoming, sung = lyrics
@@ -236,7 +248,8 @@ def draw_full_data(draw, metrics, gpu_name, cyan, white, navy, lyrics=None):
     text(281, 149, "内存已用", 18, bold=True)
     text(281, 181, capacity(metrics.ram_used, metrics.ram_total), 22, bold=True)
     text(281, 271, "CPU 温度", 18, bold=True)
-    text(281, 304, "—", 25, bold=True)
+    temperature = getattr(metrics,"cpu_temp",None)
+    text(281, 304, "—" if temperature is None else f"{temperature:.0f}°C", 25, bold=True)
     text(151, 302, "—" if extra.cpu_mhz is None else str(extra.cpu_mhz), 25,
          bold=True, ink=white, anchor="mm")
     text(151, 330, "MHz", 13, anchor="mm")

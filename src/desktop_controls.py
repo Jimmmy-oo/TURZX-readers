@@ -5,7 +5,7 @@ import threading
 from tkinter import TclError
 import ctypes as C
 from ctypes import wintypes as W
-from pathlib import Path
+from installation import reader_icon
 from time import monotonic
 
 from jx13_input import Jx13Input, WM_INPUT, WM_INPUT_DEVICE_CHANGE
@@ -219,8 +219,8 @@ class DesktopControls:
                                W.HANDLE,C.c_void_p,W.DWORD)(self.hwnd,blob,0)
         load_image = bind(user, "LoadImageW", W.HANDLE, W.HINSTANCE, W.LPCWSTR, W.UINT,
                           C.c_int, C.c_int, W.UINT)
-        path = Path(__file__).with_name("reader.ico")
-        self.custom_icon = load_image(None, str(path), 1, 0, 0, 0x0010 | 0x0040)
+        metric = bind(user, "GetSystemMetrics", C.c_int, C.c_int)
+        self.custom_icon = load_image(None, reader_icon(), 1, metric(49), metric(50), 0x0010)
         load_icon = bind(user, "LoadIconW", W.HICON, W.HINSTANCE, C.c_void_p)
         self.icon = IconData(size=C.sizeof(IconData), hwnd=self.hwnd, id=1, flags=7,
                              message=WM_TRAY, icon=self.custom_icon or load_icon(None, 32512),
@@ -337,10 +337,10 @@ class DesktopControls:
         for _ in range(self.volume.flush(now)):
             self.default_proc(self.hwnd, 0x0319, self.hwnd, 9 << 16)
 
-    def show_notice(self, text):
+    def show_notice(self, text, title="图显阅读器 · AI"):
         if self.in_tray:
             notice = IconData(size=C.sizeof(IconData), hwnd=self.hwnd, id=1,
-                              flags=16, title="图显阅读器 · AI", info=text, info_flags=0x11)
+                              flags=16, title=title, info=text, info_flags=0x11)
             self.notify(1, C.byref(notice))
 
     def restore_icon(self):
@@ -451,6 +451,7 @@ class DesktopControls:
             self.pad = None
             return
         import tkinter as tk
+        self.root.loadtk()
         pad = self.pad = tk.Toplevel(self.root)
         pad.title("JX-13 防误点区")
         pad.attributes("-topmost", True)

@@ -77,7 +77,9 @@ def test_all_pages_fit(app):
     ui=a.ui
     for key in ("fullscreen","reading","music","ai","settings","library"):
         ui.targets=[]
-        ui.p=desktop_ui.Painter()
+        ui.content_height=(desktop_ui.control_layout(key,desktop_ui.H)[0]
+                           if key in desktop_ui.CONTROL_ROWS else desktop_ui.H)
+        ui.p=desktop_ui.Painter(h=ui.content_height)
         ui.toolbar()
         if key in ("settings","library"):
             ui.view=key
@@ -89,5 +91,19 @@ def test_all_pages_fit(app):
         for x,y,w,h,fn in ui.targets:
             assert callable(fn)
             assert 0<=x<x+w<=desktop_ui.W
-            assert 0<=y<y+h<=desktop_ui.H
+            assert 0<=y<y+h<=ui.content_height
     ui.p=None
+
+def test_success_notice_excludes_progress_and_failed_writes(app,monkeypatch):
+    ui=app.ui
+    ui.saved=Mock()
+    app.save_progress()
+    ui.saved.assert_not_called()
+    app.save_settings()
+    ui.saved.assert_called_once()
+    with monkeypatch.context() as m:
+        m.setattr(reader,"write_state",Mock(side_effect=OSError("write failed")))
+        m.setattr(reader.messagebox,"showwarning",Mock())
+        app.save_settings()
+        reader.messagebox.showwarning.assert_called_once()
+    ui.saved.assert_called_once()
