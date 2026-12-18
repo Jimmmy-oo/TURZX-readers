@@ -4,15 +4,15 @@
 
 ![横屏阅读示例，左侧显示内存、CPU、GPU 和温度，右侧为羊皮纸配色的小说正文及整书进度线](docs/images/reading.png)
 
-[下载 v0.3.0 安装包](https://github.com/Jimmmy-oo/TURZX-readers/releases/download/v0.3.0/TurzxReader-0.3.0-windows-x64-Setup.exe) · [SHA-256 校验文件](https://github.com/Jimmmy-oo/TURZX-readers/releases/download/v0.3.0/TurzxReader-0.3.0-windows-x64-Setup.exe.sha256) · [安装和连接](#安装包与设备连接) · [模式预览](#模式预览) · [设备兼容性](docs/compatibility.md) · [版本记录与 SHA-256](https://github.com/Jimmmy-oo/TURZX-readers/releases)
+[下载 v0.3.1 安装包](https://github.com/Jimmmy-oo/TURZX-readers/releases/download/v0.3.1/TurzxReader-0.3.1-windows-x64-Setup.exe) · [SHA-256 校验文件](https://github.com/Jimmmy-oo/TURZX-readers/releases/download/v0.3.1/TurzxReader-0.3.1-windows-x64-Setup.exe.sha256) · [安装和连接](#安装包与设备连接) · [模式预览](#模式预览) · [设备兼容性](docs/compatibility.md) · [版本记录与 SHA-256](https://github.com/Jimmmy-oo/TURZX-readers/releases)
 
 适用于 Windows x64 和 1920 × 480 横屏，USB 设备 ID 为 `1CBE:0088`。程序直接连接小屏，无需运行官方 TURZX。
 
-> **推荐使用 v0.3.0 安装包**。已包含 Windows 运行库、播放器识别组件、FFmpeg、动态主题和海洋馆动画。安装时可选 JX-13 蓝牙遥控和登录自启。升级前请从托盘退出旧版，再安装到原目录。
+> **推荐使用 v0.3.1 安装包**。已包含 Windows 运行库、播放器识别组件、FFmpeg、动态主题和海洋馆动画。安装时可选 JX-13 蓝牙遥控和登录自启。升级前请从托盘退出旧版，再安装到原目录。
 
 ## 直接使用仓库版（可选）
 
-**main 分支已包含 v0.3.0 发布后的更新。** 仓库版可在「设置 → 运行诊断」查看 USB 通信、重连和进程资源记录。配置保存后会同步生成 `reading-progress.bak`，主文件损坏时启动自动恢复。
+**v0.3.1 已同步更新安装包与仓库版。** 可在「设置 → 运行诊断」查看 USB 通信、重连和进程资源记录。配置保存后会同步生成 `reading-progress.bak`，主文件损坏时启动自动恢复。
 
 - 全屏仪表、阅读侧栏和黑胶歌词复用未变化区域的压缩数据，减少重复编码。设备仍接收完整前景，背景动画独立播放。
 - 预览区右上角的图钉可固定预览。最小化窗口后释放桌面预览图，恢复窗口后重新绘制，小屏继续运行。

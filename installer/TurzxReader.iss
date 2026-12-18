@@ -1,4 +1,4 @@
-﻿#define Version "0.3.0"
+﻿#define Version "0.3.1"
 #ifndef Stage
   #error Define Stage with the absolute path of the prepared release
 #endif

@@ -8,7 +8,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
-CURRENT = "0.3.0"
+CURRENT = "0.3.1"
 REPO = "Jimmmy-oo/TURZX-readers"
 API = "https://api.github.com/repos/" + REPO + "/releases/latest"
 BASE = "https://github.com/" + REPO + "/releases/download/"
